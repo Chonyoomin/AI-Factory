@@ -4,6 +4,8 @@ The orchestrator invokes this deterministic agent after the last human-approved 
 
 The report records the target commit and reports `conflict_free`, `conflicts`, or `already_in_target`. A conflict can be reviewed on the published branch. The check uses Git's merge engine. GitHub still enforces branch protection, reviews, and status checks when the branch is submitted for merge.
 
+The hosted public mirror checks the complete public snapshot and publishes it on a separate branch. It then fast-forwards public `main` to that verified commit if the branch can merge cleanly and the base has stayed current.
+
 The agent reads this policy from the trusted bootstrap configuration, never from the candidate worktree. It checks each outgoing commit, including files removed by later commits, and rejects ignored paths, credentials, private markers, unsupported Git entries, and binaries without a reviewed hash. Git ignore rules keep local artifacts out of routine staging. Forced staging still triggers the publishing check.
 
 Keep private requirements under the ignored `PRD/` directory. The policy blocks that directory and `PRD-*.pdf` files even if an operator approves a binary hash. The guard also blocks email addresses with non-reserved domains in outgoing Git metadata, paths, and file content. Factory-generated checkpoints use a local identity.
