@@ -22,8 +22,6 @@ id_ed25519*
 credentials/
 secrets/
 private/
-/PRD/
-PRD-*.pdf
 *.sqlite
 *.sqlite-*
 *.sqlite3
@@ -47,3 +45,5 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+/PRD/
+PRD-*.pdf

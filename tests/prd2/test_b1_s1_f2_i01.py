@@ -80,6 +80,8 @@ def test_self_plan_runs_verified_handoff_and_preserves_bootstrap(tmp_path, monke
         shutil.copyfile(REPO / name, bootstrap / name)
     for name in ("configs", "prompts", "skills"):
         shutil.copytree(REPO / name, bootstrap / name)
+    with (bootstrap / ".gitignore").open("a", encoding="utf-8") as rules:
+        rules.write("\n/PRD/\n")
     (bootstrap / "PRD").mkdir()
     writer = PdfWriter()
     page = writer.add_blank_page(width=144, height=144)
