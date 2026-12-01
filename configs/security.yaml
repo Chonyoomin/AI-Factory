@@ -1,0 +1,22 @@
+version: 1
+image: ai-factory-runner:0.1
+cpus: 1
+memory: 512m
+pids: 96
+timeout_seconds: 45
+max_file_bytes: 500000
+max_workspace_bytes: 25000000
+max_workspace_files: 3000
+write_paths: [src/, app/, tests/, docs/, README.md, pyproject.toml, prompts/, configs/]
+test_paths: [tests/]
+protected_names:
+  [.git, .env, .factory, .venv, .agents, .codex, .aws, .ssh, node_modules, __pycache__,
+   .pytest_cache, .mypy_cache, .ruff_cache, .bootstrap-work, conftest.py]
+commands:
+  pytest:
+    argv: [python, -I, -B, /opt/factory/run-tests.py, tests]
+    tools: [run_tests, execute_command]
+    red_exit_code: 1
+  cli_help:
+    argv: [python, -B, -m, app, --help]
+    tools: [launch_application]

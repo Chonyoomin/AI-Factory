@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-software-factory"
+version = "0.1.0"
+description = "Supervised AI Software Factory bootstrap"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28,<1",
+    "langgraph>=1.2,<2",
+    "pydantic>=2.11,<3",
+    "pypdf>=6,<7",
+    "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+dev = ["mypy>=1.15,<3", "pytest>=8,<10", "ruff>=0.15,<1", "types-PyYAML>=6,<7"]
+
+[project.scripts]
+factory = "factory.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+files = ["src/factory"]

@@ -1,0 +1,279 @@
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import Field, field_validator, model_validator
+
+from factory.schemas import Contract, Identifier, Tool
+
+AGENT_IDS = (
+    "intent",
+    "prd",
+    "ingestion",
+    "architect",
+    "planner",
+    "coder",
+    "tester",
+    "debugger",
+    "documentation",
+    "reviewer",
+    "integrator",
+    "overseer",
+    "execution_evaluator",
+    "functional_evaluator",
+    "user_simulator",
+    "bug_detector",
+    "regression_evaluator",
+    "security_evaluator",
+    "final_evaluator",
+)
+
+
+class FactoryError(Exception):
+    """An operator-facing failure with no raw provider or process internals."""
+
+
+class UniqueKeys(yaml.SafeLoader):
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            raise FactoryError("Duplicate YAML keys are forbidden")
+        return result
+
+
+def read_yaml(path: Path, markdown: bool = False) -> Any:
+    value = path.read_text(encoding="utf-8")
+    if markdown:
+        blocks = re.findall(r"^```ya?ml\s*\n(.*?)^```[ \t]*$", value, re.MULTILINE | re.DOTALL)
+        if len(blocks) != 1:
+            raise FactoryError(f"{path.name} must contain exactly one YAML block")
+        value = blocks[0]
+    return yaml.load(value, Loader=UniqueKeys)
+
+
+def env_value(value: str | int | None) -> str | None:
+    if value is None:
+        return None
+    value = str(value)
+    match = re.fullmatch(r"\$\{([A-Z][A-Z0-9_]*)(?::-(.+))?\}", value)
+    return (os.getenv(match[1]) or match[2]) if match else value
+
+
+class AgentSpec(Contract):
+    responsibility: str
+    prompt: str
+    output: str
+    context: list[str]
+    tools: list[Tool]
+    timeout_seconds: int = Field(gt=0, le=900)
+    retries: int = Field(ge=0, le=3)
+    escalation: Literal["human"] = "human"
+
+
+class AgentConfig(Contract):
+    version: Literal[1]
+    agents: dict[Identifier, AgentSpec]
+
+
+class ModelSpec(Contract):
+    provider: Literal["openai_compatible", "anthropic", "codex_adapter", "claude_cli", "codex_cli"]
+    model: str
+    endpoint: str | None = None
+    credential_env: str | None = None
+    context_tokens: int | str
+    concurrency: int = Field(default=1, ge=1, le=8)
+    timeout_seconds: int = Field(default=120, gt=0, le=900)
+    reasoning: Literal["none", "openai", "anthropic_adaptive", "ollama_disabled"] = "none"
+    structured: bool = True
+    input_microusd_per_token: int | None = Field(default=None, ge=0)
+    output_microusd_per_token: int | None = Field(default=None, ge=0)
+    managed_input_tokens: int = Field(default=0, ge=0, le=32000)
+
+    @property
+    def commercial(self) -> bool:
+        return self.provider != "openai_compatible"
+
+    @property
+    def subscription(self) -> bool:
+        return self.provider in {"claude_cli", "codex_cli"}
+
+    @field_validator("reasoning", mode="before")
+    @classmethod
+    def resolve_reasoning(cls, value: Any) -> Any:
+        return env_value(value) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def compatibility(self) -> "ModelSpec":
+        supported = {
+            "openai_compatible": {"none", "ollama_disabled"},
+            "anthropic": {"none", "anthropic_adaptive"},
+            "codex_adapter": {"none", "openai"},
+            "claude_cli": {"none"},
+            "codex_cli": {"none", "openai"},
+        }
+        if self.reasoning not in supported[self.provider]:
+            raise ValueError("Reasoning control is unsupported by this adapter")
+        if (self.provider == "openai_compatible") != (self.endpoint is not None):
+            raise ValueError("Only the local adapter takes a configurable endpoint")
+        if self.commercial and not self.subscription and not self.credential_env:
+            raise ValueError("Commercial adapters require an explicit credential variable")
+        if self.subscription and any(
+            value is not None
+            for value in (
+                self.credential_env,
+                self.input_microusd_per_token,
+                self.output_microusd_per_token,
+            )
+        ):
+            raise ValueError("Subscription adapters use native sign-in and a call allowance")
+        if self.managed_input_tokens and not self.subscription:
+            raise ValueError("Only native CLI adapters have managed input overhead")
+        return self
+
+
+class ModelConfig(Contract):
+    version: Literal[1]
+    models: dict[Identifier, ModelSpec]
+    agents: dict[Identifier, Identifier]
+    subscription_alternatives: dict[Identifier, Identifier] = Field(default_factory=dict)
+
+
+class SkillSpec(Contract):
+    source: str
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    upstream_path: str
+    license: str
+    guidance: str
+    files: dict[str, str]
+    requires: list[Identifier] = Field(default_factory=list)
+
+
+class SkillConfig(Contract):
+    version: Literal[1]
+    skills: dict[Identifier, SkillSpec]
+    agents: dict[Identifier, list[Identifier]]
+
+
+class Effort(Contract):
+    max_input_tokens: int = Field(gt=0)
+    max_output_tokens: int = Field(gt=0)
+
+
+class RoutePolicy(Contract):
+    allow_commercial_fallback: bool
+    fallback_models: dict[Identifier, Identifier] = Field(default_factory=dict)
+    max_retries: int = Field(ge=0, le=3)
+
+
+class RouterConfig(Contract):
+    version: Literal[1]
+    effort_profiles: dict[Identifier, Effort]
+    agents: dict[Identifier, Identifier]
+    routing: RoutePolicy
+
+
+class CommandSpec(Contract):
+    argv: list[str] = Field(min_length=1)
+    tools: list[Literal["execute_command", "run_tests", "launch_application"]]
+    red_exit_code: int | None = Field(default=None, ge=1, le=125)
+
+
+class SecurityConfig(Contract):
+    version: Literal[1]
+    image: str
+    cpus: float = Field(gt=0, le=8)
+    memory: str = Field(pattern=r"^[1-9][0-9]*[mg]$")
+    pids: int = Field(gt=0, le=512)
+    timeout_seconds: int = Field(gt=0, le=300)
+    max_file_bytes: int = Field(gt=0, le=2_000_000)
+    max_workspace_bytes: int = Field(gt=0, le=100_000_000)
+    max_workspace_files: int = Field(gt=0, le=20_000)
+    commands: dict[Identifier, CommandSpec]
+    write_paths: list[str]
+    test_paths: list[str]
+    protected_names: list[str]
+
+
+class Settings:
+    def __init__(self, root: Path, *, subscriptions: bool = False):
+        self.root = root.resolve(strict=True)
+        self.subscriptions = subscriptions
+        self._verify_snapshot()
+        self.agents = AgentConfig.model_validate(read_yaml(self.root / "AGENTS.md", True))
+        self.models = ModelConfig.model_validate(read_yaml(self.root / "MODELS.md", True))
+        alternatives = self.models.subscription_alternatives
+        for original, replacement in alternatives.items():
+            source = self.models.models.get(original)
+            target = self.models.models.get(replacement)
+            if (
+                not source
+                or not target
+                or (source.provider, target.provider)
+                not in {
+                    ("anthropic", "claude_cli"),
+                    ("codex_adapter", "codex_cli"),
+                }
+            ):
+                raise FactoryError("Invalid subscription replacement for model assignment")
+        if subscriptions:
+            self.models.agents = {
+                name: alternatives.get(model, model) for name, model in self.models.agents.items()
+            }
+        self.skills = SkillConfig.model_validate(read_yaml(self.root / "SKILLS.md", True))
+        self.router = RouterConfig.model_validate(read_yaml(self.root / "ROUTER.md", True))
+        self.security = SecurityConfig.model_validate(
+            read_yaml(self.root / "configs/security.yaml")
+        )
+        ids = set(AGENT_IDS)
+        if any(
+            set(mapping) != ids
+            for mapping in (self.agents.agents, self.models.agents, self.router.agents)
+        ):
+            raise FactoryError("Agent, model and effort registries must cover all 19 agent IDs")
+        if (
+            set(self.models.agents.values()) | set(self.router.routing.fallback_models.values())
+        ) - self.models.models.keys():
+            raise FactoryError("Unknown model assignment")
+        if subscriptions and any(
+            self.models.models[key].commercial and not self.models.models[key].subscription
+            for key in self.active_models
+        ):
+            raise FactoryError("The subscription profile has an active usage-billed API assignment")
+        if set(self.router.routing.fallback_models) - ids:
+            raise FactoryError("Unknown agent fallback assignment")
+        if set(self.router.agents.values()) - self.router.effort_profiles.keys():
+            raise FactoryError("Unknown effort profile")
+        if self.skills.agents.keys() - ids or any(
+            set(names) - self.skills.skills.keys() for names in self.skills.agents.values()
+        ):
+            raise FactoryError("Unknown agent or skill assignment")
+        commands = [tuple(spec.argv) for spec in self.security.commands.values()]
+        if len(commands) != len(set(commands)):
+            raise FactoryError("Duplicate command authorization")
+
+    @property
+    def active_models(self) -> set[str]:
+        return set(self.models.agents.values())
+
+    def _verify_snapshot(self) -> None:
+        manifest = self.root / "BOOTSTRAP-MANIFEST.json"
+        if not manifest.exists():
+            return
+        try:
+            entries = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+            if not isinstance(entries, dict) or not entries:
+                raise ValueError
+            for relative, expected in entries.items():
+                path = self.root / relative
+                if (
+                    not path.resolve(strict=True).is_relative_to(self.root)
+                    or path.is_symlink()
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected
+                ):
+                    raise ValueError
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise FactoryError("Frozen bootstrap files failed manifest verification") from exc
