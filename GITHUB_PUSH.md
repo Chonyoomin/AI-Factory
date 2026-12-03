@@ -10,7 +10,7 @@ The split-repository publisher scans the public snapshot of each approved checkp
 
 The agent reads this policy from the trusted bootstrap configuration, never from the candidate worktree. It checks each outgoing commit, including files removed by later commits, and rejects ignored paths, credentials, private markers, unsupported Git entries, and binaries without a reviewed hash. Git ignore rules keep local artifacts out of routine staging. Forced staging still triggers the publishing check.
 
-Keep private requirements under the ignored `PRD/` directory. The policy blocks that directory and `PRD-*.pdf` files even if an operator approves a binary hash. The guard also blocks email addresses with non-reserved domains in outgoing Git metadata, paths, and file content. Factory-generated checkpoints use a local identity.
+Keep private requirements under the ignored `PRD/` directory. The policy blocks that directory and `PRD-*.pdf` files even if an operator approves a binary hash. The guard also blocks email addresses with non-reserved domains in outgoing Git metadata, paths, and file content. The public mirror permits the approved GitHub `noreply` identity only in the snapshot's author field. Private factory checkpoints use a local identity.
 
 Use a private marker on its own line, optionally prefixed with a comment marker. Keep private files under `private/` or a protected directory below. Review binary content separately before adding its exact repository-relative path and SHA-256 to `approved_binaries` in the trusted configuration. Hash approval applies only to that exact content. Built-in credential checks are always active.
 

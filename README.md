@@ -2,6 +2,8 @@
 
 Bootstrap v0.1 is a supervised Python CLI for turning an approved PRD into scoped tasks, then recording test, review, evaluation and approval evidence before committing changes to a registered Git workspace.
 
+Maintained by [@Chonyoomin](https://github.com/Chonyoomin).
+
 - [Environment verification](docs/environment.md)
 - [Bootstrap evaluation and handoff readiness](docs/readiness.md)
 
