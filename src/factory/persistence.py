@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import Field
 
@@ -105,6 +106,10 @@ class Store:
                 CREATE TABLE IF NOT EXISTS subscription_calls (
                     seq INTEGER PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_reservation (
+                    project TEXT NOT NULL, task TEXT NOT NULL, model TEXT NOT NULL, lease TEXT NOT NULL,
+                    PRIMARY KEY (project, task)
+                );
                 CREATE TABLE IF NOT EXISTS control (
                     project TEXT PRIMARY KEY, action TEXT NOT NULL
                 );
@@ -191,7 +196,10 @@ class Store:
                 "UPDATE project SET value = ? WHERE id = ?", (project.model_dump_json(), project.id)
             )
             self._artifacts(conn, project.id, artifacts or {})
-            self._log(conn, project.id, kind, data or {})
+            details = data or {}
+            if project.candidate and artifacts:
+                details = {**details, "recorded_artifacts": sorted(artifacts)}
+            self._log(conn, project.id, kind, details)
 
     def _artifacts(self, conn: sqlite3.Connection, project: str, artifacts: dict[str, Any]) -> None:
         conn.executemany(
@@ -201,12 +209,90 @@ class Store:
 
     def artifact(self, project: str, name: str) -> Any:
         with self.connect() as conn:
+            if name == "EXECUTION_TRACE.json":
+                conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT value FROM artifact WHERE project = ? AND name = ?", (project, name)
             ).fetchone()
-        if row is None:
-            raise FactoryError(f"No artifact named {name}")
-        return json.loads(row[0])
+            if row is None:
+                raise FactoryError(f"No artifact named {name}")
+            value = json.loads(row[0])
+            if name == "EXECUTION_TRACE.json":
+                return self._execution_trace(conn, project, value)
+            return value
+
+    def _execution_trace(self, conn: sqlite3.Connection, project: str, trace: dict[str, Any]) -> dict[str, Any]:
+        def read(name: str) -> Any:
+            row = conn.execute(
+                "SELECT value FROM artifact WHERE project = ? AND name = ?", (project, name)
+            ).fetchone()
+            return None if row is None else json.loads(row[0])
+
+        defects: list[dict[str, Any]] = []
+        plan = trace["plan_trace"]
+        if read("ISSUE_TASK_TRACE.json") != plan:
+            defects.append({"task_id": None, "artifact": "ISSUE_TASK_TRACE.json", "reason": "Plan trace mismatch"})
+        issues = {item["id"] for item in read("ISSUES.json") or []}
+        requirements = {item["id"] for item in read("REQUIREMENTS.json") or []}
+        project_row = conn.execute("SELECT value FROM project WHERE id = ?", (project,)).fetchone()
+        completed_count = json.loads(project_row[0])["task_index"] if project_row is not None else 0
+        completed = set(trace["task_order"][:completed_count])
+        tasks = trace["tasks"] = {}
+        for task_id, linkage in plan["tasks"].items():
+            binding = read(f"_{task_id}-execution-checkpoint.json") or {}
+            checkpoint = read(f"{task_id}-checkpoint.json") or {}
+            commit = binding.get("commit") or checkpoint.get("commit")
+            revision = binding.get("revision") or read(f"_{task_id}-validation-revision.json")
+            is_complete = task_id in completed
+            if commit:
+                state = "recorded"
+            elif is_complete:
+                state = "missing"
+            else:
+                state = "active" if revision else "pending"
+            task = tasks[task_id] = {
+                **linkage, "status": state, "commit": commit, "revision": revision,
+                "source_changes": {}, "evaluations": {},
+            }
+            if is_complete and (not commit or checkpoint.get("commit") != binding.get("commit")):
+                defects.append({"task_id": task_id, "artifact": f"{task_id}-checkpoint.json",
+                                "reason": "Checkpoint and evidence binding disagree"})
+            if is_complete and (set(linkage["requirement_ids"]) - requirements or set(linkage["issue_ids"]) - issues):
+                defects.append({"task_id": task_id, "artifact": "ISSUE_TASK_TRACE.json",
+                                "reason": "Completed task has a missing issue or requirement link"})
+            for phase in ("source", "validation", "review", *trace["evaluator_roles"]):
+                artifact = f"{task_id}-{phase}-{revision}.json" if revision else None
+                content = None if artifact is None else read(artifact)
+                expected = binding.get("evidence", {}).get(phase)
+                if expected is not None and content is not None and fingerprint(content) != expected:
+                    content = None
+                if content is None and is_complete:
+                    defects.append({"task_id": task_id, "artifact": artifact, "phase": phase,
+                                    "reason": "Completed task has missing or changed evidence"})
+                item = {
+                    "artifact": artifact, "revision": revision,
+                    "status": "recorded" if content is not None else "missing" if is_complete else "pending",
+                }
+                if phase == "source":
+                    task["source_changes"] = content or {}
+                    task["source_evidence"] = item
+                elif phase == "validation":
+                    if content is not None:
+                        item["passed"] = bool(content) and all(
+                            run["exit_code"] == 0 and not run["timed_out"] for run in content
+                        )
+                    task[phase] = item
+                elif phase == "review":
+                    if content is not None:
+                        item["approved"] = content["approved"]
+                    task[phase] = item
+                else:
+                    if content is not None:
+                        item["passed"] = content["passed"]
+                    task["evaluations"][phase] = item
+        trace["coverage"] = read("ISSUE_COVERAGE.json")
+        trace["defects"] = defects
+        return trace
 
     def artifact_names(self, project: str) -> list[str]:
         with self.connect() as conn:
@@ -220,6 +306,48 @@ class Store:
     def log(self, project: str, kind: str, **data: Any) -> None:
         with self.connect() as conn:
             self._log(conn, project, kind, data)
+
+    def reserve_dispatch(self, project: str, task: str, model: str, capacity: int) -> str | None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute("SELECT 1 FROM control WHERE project = ?", (project,)).fetchone()
+            owner = conn.execute("SELECT value FROM project WHERE id = ?", (project,)).fetchone()
+            if pending is not None or (owner is not None and json.loads(owner[0])["status"] != "ready"):
+                return None
+            active = conn.execute("SELECT COUNT(*) FROM dispatch_reservation WHERE model = ?", (model,)).fetchone()[0]
+            if active >= capacity:
+                return None
+            lease = uuid4().hex
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO dispatch_reservation VALUES (?, ?, ?, ?)", (project, task, model, lease)
+            ).rowcount
+            if not inserted:
+                return None
+            self._log(conn, project, "dispatch_capacity_reserved", {"task": task, "model": model})
+            return lease
+
+    def release_dispatch(self, project: str, task: str, lease: str) -> None:
+        with self.connect() as conn:
+            released = conn.execute(
+                "DELETE FROM dispatch_reservation WHERE project = ? AND task = ? AND lease = ?",
+                (project, task, lease),
+            ).rowcount
+            if released:
+                self._log(conn, project, "dispatch_capacity_released", {"task": task})
+
+    def reconcile_dispatch(self, project: str) -> None:
+        """Release stale proposal leases after the caller acquires the project lock."""
+        with self.connect() as conn:
+            self._reconcile_dispatch(conn, project)
+
+    def _reconcile_dispatch(self, conn: sqlite3.Connection, project: str) -> None:
+        released = conn.execute("DELETE FROM dispatch_reservation WHERE project = ?", (project,)).rowcount
+        if released:
+            self._log(conn, project, "dispatch_capacity_reconciled", {"released": released})
+
+    def has_control_request(self, project: str) -> bool:
+        with self.connect() as conn:
+            return conn.execute("SELECT 1 FROM control WHERE project = ?", (project,)).fetchone() is not None
 
     def request_control(self, project: str, action: Literal["pause", "cancel"]) -> None:
         with self.connect() as conn:
@@ -240,6 +368,7 @@ class Store:
                 return
             action = command[0]
             if action == "cancel" and project.status != "complete":
+                self._reconcile_dispatch(conn, project.id)
                 project.status = "cancelled"
             elif action == "pause" and project.status == "ready":
                 project.status = "paused"

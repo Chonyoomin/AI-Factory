@@ -56,3 +56,9 @@ def load_sections(path: Path) -> list[SourceSection]:
     if len(sections) > MAX_PAGES * 3:
         raise FactoryError("PRD has too many sections for bootstrap planning")
     return sections
+
+
+def declared_requirement_ids(text: str) -> set[str]:
+    """Return explicitly labeled requirements from the approved section."""
+    pattern = r"(?m)^[ \t]*(?:(?:[-+*]|\d+[.)]|#{1,6})[ \t]+)?(?:\*\*)?(REQ[-_][A-Za-z0-9][A-Za-z0-9_-]{0,73})(?:\*\*)?[ \t]*(?::|$)"
+    return set(re.findall(pattern, text))

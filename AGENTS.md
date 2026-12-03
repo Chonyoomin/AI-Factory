@@ -1,6 +1,6 @@
 # Agents
 
-The bootstrap uses this registry to load each model agent’s instructions and enforce its tool permissions. The orchestrator owns approvals, Git checkpoints and workflow transitions. After the final approved checkpoint, it can invoke the deterministic GitHub push agent using the operator policy in [GITHUB_PUSH.md](GITHUB_PUSH.md).
+The bootstrap uses this registry to load each agent’s instructions and enforce its tool permissions. The orchestrator owns approvals, Git checkpoints and workflow transitions.
 
 ```yaml
 version: 1

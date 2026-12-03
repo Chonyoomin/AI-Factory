@@ -268,6 +268,8 @@ class Agent:
         runner: DockerRunner,
         agent: str,
         allow_commands: bool,
+        *,
+        proposal_only: bool = False,
     ):
         self.settings = settings
         self.store = store
@@ -277,6 +279,7 @@ class Agent:
         self.runner = runner
         self.id = agent
         self.allow_commands = allow_commands
+        self.proposal_only = proposal_only
         self.skills = Skills(settings)
 
     async def execute(self, task: AgentTask | None, context: AgentContext) -> AgentResult:
@@ -338,7 +341,7 @@ class Agent:
             self.id,
             task,
             self.skills,
-            self.allow_commands,
+            self.allow_commands and not self.proposal_only,
         )
         requested = {key: context.evidence[key] for key in spec.context if key in context.evidence}
         evidence: dict[str, Any] = {}

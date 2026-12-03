@@ -15,7 +15,7 @@ from factory.config import FactoryError, Settings, env_value
 from factory.doctor import doctor
 from factory.handoff import prepare_handoff
 from factory.orchestration import Workflow
-from factory.persistence import Project, Store
+from factory.persistence import Store
 from factory.schemas import Approval
 from factory.skills import Skills
 
@@ -68,6 +68,7 @@ def parser() -> argparse.ArgumentParser:
     choice = create.add_mutually_exclusive_group(required=True)
     choice.add_argument("--prd", type=Path)
     choice.add_argument("--prompt")
+    create.add_argument("--supplement")
     attach = projects.add_parser("attach")
     attach.add_argument("id")
     attach.add_argument("--prd", type=Path, required=True)
@@ -80,13 +81,7 @@ def parser() -> argparse.ArgumentParser:
     )
     run_agent.add_argument("--input", type=Path, action="append", default=[])
     for name in ("plan", "run", "status", "pause", "resume", "cancel", "report"):
-        command = commands.add_parser(name)
-        command.add_argument("id")
-        if name == "run":
-            command.add_argument("--publish-github", metavar="OWNER/REPO")
-    publish = commands.add_parser("github-push", help="Publish a completed, approved checkpoint")
-    publish.add_argument("id")
-    publish.add_argument("--repository", metavar="OWNER/REPO")
+        commands.add_parser(name).add_argument("id")
     approve = commands.add_parser("approve")
     approve.add_argument("id")
     approve.add_argument("--gate", choices=["prd", "plan", "checkpoint"], required=True)
@@ -108,13 +103,6 @@ def parser() -> argparse.ArgumentParser:
     return cli
 
 
-def project_result(workflow: Workflow, project: Project) -> dict[str, Any]:
-    result = project.model_dump()
-    if (publish := workflow.github_push_status(project.id)) is not None:
-        result["github_push"] = publish
-    return result
-
-
 async def dispatch(args: argparse.Namespace) -> Any:
     settings = Settings(args.config_root, subscriptions=args.subscriptions)
     command = args.command
@@ -128,7 +116,7 @@ async def dispatch(args: argparse.Namespace) -> Any:
             benchmark_subscriptions=args.benchmark_subscriptions,
         )
     if command == "agents":
-        agents = {
+        return {
             name: spec.model_dump()
             | {
                 "model": settings.models.agents[name],
@@ -138,12 +126,6 @@ async def dispatch(args: argparse.Namespace) -> Any:
             for name, spec in settings.agents.agents.items()
             for skills in [Skills(settings).assigned(name)]
         }
-        agents["github_push"] = {
-            "responsibility": "Publish a verified final checkpoint to its authorized GitHub branch",
-            "kind": "deterministic",
-            "policy": "GITHUB_PUSH.md",
-        }
-        return agents
     if command == "models":
         return {
             name: spec.model_dump()
@@ -179,6 +161,7 @@ async def dispatch(args: argparse.Namespace) -> Any:
             args.workspace,
             prd=getattr(args, "prd", None),
             prompt=getattr(args, "prompt", None),
+            supplement=getattr(args, "supplement", None),
             references=args.reference_prd,
             external_models=args.external_models,
             budget_microusd=args.budget_microusd,
@@ -186,22 +169,15 @@ async def dispatch(args: argparse.Namespace) -> Any:
         ).model_dump()
     if command == "agent":
         return await workflow.standalone(args.id, args.agent, args.objective, args.input)
-    if command == "github-push":
-        if args.repository:
-            workflow.enable_github_push(args.id, args.repository)
-        return workflow.publish_github_checkpoint(args.id)
     if command in {"plan", "run"}:
-        if command == "run" and args.publish_github:
-            workflow.enable_github_push(args.id, args.publish_github)
-        project = await workflow.run(args.id, planning_only=command == "plan")
-        return project_result(workflow, project)
+        return (await workflow.run(args.id, planning_only=command == "plan")).model_dump()
     if command == "status":
-        return project_result(workflow, store.get(args.id))
+        return store.get(args.id).model_dump()
     if command in {"pause", "cancel", "resume"}:
         project = workflow.set_status(args.id, command)
         if command == "resume" and project.status == "ready":
             project = await workflow.run(args.id)
-        return project_result(workflow, project)
+        return project.model_dump()
     if command == "approve":
         return workflow.approve(
             args.id,
@@ -227,7 +203,6 @@ async def dispatch(args: argparse.Namespace) -> Any:
         "commercial_accounted_microusd": store.spent(args.id),
         "subscription_calls": store.subscription_calls(args.id),
         "execution": [item.model_dump() for item in store.records(args.id)],
-        "github_push": workflow.github_push_status(args.id),
     }
 
 
@@ -248,9 +223,4 @@ def main(argv: list[str] | None = None) -> int:
         print(f"factory: {type(exc).__name__} while loading local inputs or state", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=True, indent=2))
-    if isinstance(result, dict) and (
-        result.get("status") == "blocked"
-        or (result.get("github_push") or {}).get("status") == "blocked"
-    ):
-        return 1
-    return 0
+    return 1 if isinstance(result, dict) and result.get("status") == "blocked" else 0

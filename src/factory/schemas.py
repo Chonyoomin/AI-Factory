@@ -1,4 +1,5 @@
 from collections import Counter
+from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Any, Literal
 
@@ -47,6 +48,19 @@ class PRDValidation(Contract):
     material_changes: bool
     summary: Text
     proposed_markdown: str | None = None
+    ambiguities: list[str] = Field(default_factory=list)
+
+
+class Constraint(Contract):
+    kind: Literal["security", "performance", "accessibility", "other"]
+    statement: Text
+    scope: Literal["shared", "issue"] = "issue"
+
+
+class IssueScenario(Contract):
+    outcome: Literal["intended", "blocked"]
+    exercise: Text
+    expected: Text
 
 
 class Requirement(Contract):
@@ -54,6 +68,7 @@ class Requirement(Contract):
     statement: Text
     sources: list[Text] = Field(min_length=1)
     acceptance: list[Text] = Field(min_length=1)
+    constraints: list[Constraint] = Field(default_factory=list)
 
 
 class Issue(Contract):
@@ -61,6 +76,26 @@ class Issue(Contract):
     title: Text
     requirement_ids: list[Identifier] = Field(min_length=1)
     dependencies: list[Identifier]
+
+    outcome: Text | None = None
+    prd_references: list[Text] = Field(default_factory=list)
+    intent_reference: Text | None = None
+    constraints: list[Constraint] = Field(default_factory=list)
+    acceptance_criteria: list[Text] = Field(default_factory=list)
+    behavioral_tests: list[Text] = Field(default_factory=list)
+    evaluation_scenarios: list[IssueScenario] = Field(default_factory=list)
+    boundaries: list[Text] = Field(default_factory=list)
+    human_intervention: list[Text] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_outcomes(self) -> "Issue":
+        unique_ids(self.requirement_ids)
+        unique_ids(self.dependencies)
+        if self.evaluation_scenarios and {case.outcome for case in self.evaluation_scenarios} != {
+            "intended", "blocked"
+        }:
+            raise ValueError("Issue scenarios must cover intended and blocked outcomes")
+        return self
 
 
 class Ingestion(Contract):
@@ -73,7 +108,8 @@ class Ingestion(Contract):
         dependency_order({item.id: item.dependencies for item in self.issues}, len(self.issues))
         covered = {rid for issue in self.issues for rid in issue.requirement_ids}
         if covered != requirement_ids:
-            raise ValueError("Issues must reference every requirement and only known requirements")
+            detail = f"uncovered {sorted(requirement_ids - covered)}; unknown {sorted(covered - requirement_ids)}"
+            raise ValueError(f"Issues must reference every requirement and only known requirements ({detail})")
         return self
 
 
@@ -81,6 +117,25 @@ class Architecture(Contract):
     markdown: Text
     decisions: list[Text]
     review: Text
+
+
+class TaskState(StrEnum):
+    CREATED = "CREATED"
+    READY = "READY"
+    IN_PROGRESS = "IN_PROGRESS"
+    VALIDATING = "VALIDATING"
+    UNDER_REVIEW = "UNDER_REVIEW"
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+    EVALUATING = "EVALUATING"
+    APPROVED = "APPROVED"
+    COMMITTED = "COMMITTED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    RETRYING = "RETRYING"
+    BLOCKED = "BLOCKED"
+    ESCALATED = "ESCALATED"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    CANCELLED = "CANCELLED"
 
 
 class AgentTask(Contract):
@@ -239,3 +294,72 @@ class ExecutionRecord(Contract):
     time: Text
     kind: Text
     data: dict[str, Any]
+
+
+CommitId = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class ReleaseEvidence(Contract):
+    artifact: Text
+    sha256: Sha256
+
+
+class ReleaseCandidate(Contract):
+    version: Literal[1] = 1
+    project_id: Identifier
+    task_id: Identifier
+    revision: CommitId
+    checkpoint_fingerprint: Sha256
+    deterministic_validation: ReleaseEvidence
+    independent_review: ReleaseEvidence
+    observed_functionality: ReleaseEvidence
+    final_recommendation: ReleaseEvidence
+
+
+class ReleaseApproval(Contract):
+    project_id: Identifier
+    revision: CommitId
+    evidence_fingerprint: Sha256
+    approved: bool
+    actor: Annotated[str, Field(pattern=r"\S")]
+
+
+class IntakeSource(Contract):
+    kind: Literal["document", "prompt"]
+    sections: list[SourceSection]
+    request: str | None = None
+
+
+class IntakeIntent(Contract):
+    status: Literal["as_written", "confirmed"]
+    intent: Intent | None = None
+
+
+class IntakeRevision(Contract):
+    sections: list[SourceSection] = Field(min_length=1)
+    sha256: Sha256
+
+
+class IntakeValidation(PRDValidation):
+    source: Text
+
+
+class SupplementedIntakeSource(Contract):
+    kind: Literal["supplemented_document"]
+    sections: list[SourceSection] = Field(min_length=1)
+    request: Literal[None] = None
+    supplement: Text
+    assessment: list[IntakeValidation] = Field(min_length=1)
+
+
+class ValidatedIntake(Contract):
+    project_id: Identifier
+    original_source: IntakeSource | SupplementedIntakeSource
+    confirmed_intent: IntakeIntent
+    validation: list[IntakeValidation] = Field(min_length=1)
+    approved_revision: IntakeRevision
+
+
+class IngestionRecord(ValidatedIntake):
+    approval: Approval

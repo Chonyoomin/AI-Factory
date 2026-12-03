@@ -15,7 +15,7 @@ from factory.skills import Skills
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_agent_and_skill_registries():
+def test_agent_and_skill_registries_and_prd_locations():
     settings = Settings(ROOT)
     assert set(settings.agents.agents) == set(AGENT_IDS)
     assert len(settings.skills.skills) == 6
@@ -25,18 +25,10 @@ def test_agent_and_skill_registries():
         schema = provider_schema(role_schema(OUTPUTS[agent.output]))
         assert schema["additionalProperties"] is False
         assert "payload" in schema["required"]
-
-
-@pytest.mark.parametrize(
-    "filename, expected", [("PRD-01-BOOTSTRAP.pdf", 11), ("PRD-02-FACTORY.pdf", 12)]
-)
-def test_local_prd_locations(filename, expected):
-    path = ROOT / "PRD" / filename
-    if not path.is_file():
-        pytest.skip("Private PRD input is unavailable")
-    sections = load_sections(path)
-    pages = {part.locator.split(",")[0] for part in sections}
-    assert len(pages) == expected
+    for filename, expected in (("PRD-01-BOOTSTRAP.pdf", 11), ("PRD-02-FACTORY.pdf", 12)):
+        sections = load_sections(ROOT / "PRD" / filename)
+        pages = {part.locator.split(",")[0] for part in sections}
+        assert len(pages) == expected
 
 
 @pytest.mark.parametrize(

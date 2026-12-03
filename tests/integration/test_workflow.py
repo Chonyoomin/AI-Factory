@@ -10,7 +10,6 @@ import pytest
 
 from factory.config import FactoryError, Settings
 from factory.execution import DockerRunner
-from factory.github_push import GitHubPushAgent
 from factory.models import Router
 from factory.orchestration import EVALUATORS, Workflow
 from factory.persistence import Project, Store
@@ -290,35 +289,3 @@ def test_cannot_register_bootstrap_as_candidate(tmp_path):
     workflow = Workflow(settings, Store(tmp_path / "state"))
     with pytest.raises(FactoryError, match="separate"):
         workflow.register("blocked", ROOT, candidate=True)
-
-
-def test_github_push_waits_for_final_checkpoint_and_retries(fixture, monkeypatch):
-    workspace, prd, _, _, workflow, run, approve = fixture
-    workflow().register("benchmark", workspace, prd=prd)
-    workflow().enable_github_push("benchmark", "operator/factory")
-    attempts = []
-
-    def publish(self, project, repository):
-        assert project.status == "complete"
-        attempts.append((project.head, repository))
-        if len(attempts) == 1:
-            raise FactoryError("Publication blocked by fixture")
-        return {"repository": repository, "status": "pushed", "commit": project.head}
-
-    monkeypatch.setattr(GitHubPushAgent, "publish", publish)
-    assert run(planning_only=True).question
-    workflow().answer("benchmark", "Yes")
-    approve(run(planning_only=True))
-    approve(run(planning_only=True))
-    approve(run())
-    last = run()
-    assert last.gate == "checkpoint" and not attempts
-    approve(last)
-    final = run()
-    assert final.status == "complete"
-    assert workflow().github_push_status("benchmark")["status"] == "blocked"
-    assert run(planning_only=True).head == final.head and len(attempts) == 1
-    for _ in range(2):
-        assert run().head == final.head
-        assert workflow().github_push_status("benchmark")["status"] == "pushed"
-    assert attempts == [(final.head, "operator/factory")] * 2

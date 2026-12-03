@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import Iterable
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,9 +9,8 @@ from langgraph.graph import END, START, StateGraph
 
 from factory.agents import OUTPUTS, Agent
 from factory.config import FactoryError, Settings
-from factory.documents import load_sections
+from factory.documents import declared_requirement_ids, load_sections
 from factory.execution import DockerRunner
-from factory.github_push import PUSH_ARTIFACT, GitHubPushAgent, github_repository
 from factory.models import Router
 from factory.persistence import Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
@@ -17,13 +18,27 @@ from factory.schemas import (
     AgentResult,
     AgentTask,
     Approval,
+    Constraint,
     Evaluation,
     FileChange,
     Ingestion,
+    IngestionRecord,
+    IntakeIntent,
+    IntakeRevision,
+    IntakeSource,
+    IntakeValidation,
+    Intent,
+    IssueScenario,
     Plan,
     PRDValidation,
+    ReleaseApproval,
+    ReleaseCandidate,
+    Requirement,
     Review,
     SourceSection,
+    SupplementedIntakeSource,
+    TaskState,
+    ValidatedIntake,
     Validation,
 )
 from factory.security import Git, Workspace, assert_disjoint, digest, matches, validate_task
@@ -52,11 +67,32 @@ STAGES = (
     "review",
     "evaluation",
     "checkpoint",
+    "checkpoint_architecture",
+    "intake_intent",
+    "supplement",
 )
+PLANNING_STAGES = {"intent", "prd", "intake_intent", "supplement", "ingestion", "architecture", "planning"}
 
 
 class GraphState(TypedDict):
     stage: str
+
+
+PROPOSAL_TRANSITIONS = {
+    TaskState.CREATED: {TaskState.READY},
+    TaskState.READY: {TaskState.IN_PROGRESS},
+    TaskState.IN_PROGRESS: {TaskState.VALIDATING, TaskState.BLOCKED},
+}
+
+
+def task_transition(current: TaskState, target: TaskState, *, exit_ready: bool, entry_ready: bool) -> TaskState:
+    if target not in PROPOSAL_TRANSITIONS.get(current, set()):
+        raise FactoryError("The task transition is not available in parallel proposal dispatch")
+    if not exit_ready:
+        raise FactoryError("The task transition exit guard failed")
+    if not entry_ready:
+        raise FactoryError("The task transition entry guard failed")
+    return target
 
 
 def source_ref(section: SourceSection) -> str:
@@ -101,6 +137,7 @@ class Workflow:
         prd: Path | None = None,
         references: list[Path] | None = None,
         prompt: str | None = None,
+        supplement: str | None = None,
         external_models: bool = False,
         budget_microusd: int = 0,
         subscription_call_limit: int = 0,
@@ -108,6 +145,12 @@ class Workflow:
     ) -> Project:
         if prd is not None and prompt is not None:
             raise FactoryError("Choose either a PRD or a product prompt")
+        if supplement is not None:
+            if prd is None:
+                raise FactoryError("Supplemental instructions require an existing PRD")
+            supplement = redact(supplement).strip()
+            if not supplement:
+                raise FactoryError("Supplemental instructions cannot be blank")
         root = directory.resolve(strict=True)
         for location in (self.settings.root, self.store.home):
             assert_disjoint(root, location)
@@ -126,14 +169,21 @@ class Workflow:
         }
         if prd is not None:
             artifacts["source"] = [section.model_dump() for section in load_sections(prd)]
-        if prompt:
-            artifacts["request"] = redact(prompt)
+            if supplement is not None:
+                artifacts["_supplement-original.json"] = {
+                    "sections": artifacts["source"], "supplement": supplement,
+                }
+        if prompt is not None:
+            request = redact(prompt)
+            if not request.strip():
+                raise FactoryError("The product prompt must contain instructions")
+            artifacts.update({"request": request, "_prompt-intake-source.json": request})
         project = Project(
             id=project_id,
             workspace=str(root),
             branch=branch,
             head=head,
-            stage="prd" if prd else ("intent" if prompt else "source"),
+            stage="supplement" if supplement is not None else "prd" if prd else "intent" if prompt else "source",
             external_models=external_models,
             budget_microusd=budget_microusd,
             subscription_call_limit=subscription_call_limit,
@@ -172,16 +222,13 @@ class Workflow:
             self.store.apply_control(project)
             if project.stage == "source":
                 raise FactoryError("Attach a PRD before planning this registration")
-            if project.status == "complete" and not planning_only:
-                with self.store.lock(f"workspace:{project.workspace}"):
-                    self._publish_complete(project)
-                return project
             if project.status != "ready":
                 return project
-            if planning_only and project.stage in STAGES[5:]:
+            if planning_only and project.stage not in PLANNING_STAGES:
                 return project
             workspace = Workspace(Path(project.workspace), self.settings.security)
             with self.store.lock(f"workspace:{workspace.root}"):
+                self.store.reconcile_dispatch(project.id)
                 graph = StateGraph(GraphState)
 
                 def node(stage: str) -> Any:
@@ -206,7 +253,7 @@ class Workflow:
                     self.store.apply_control(project)
                     if project.status != "ready":
                         break
-                    if planning_only and project.stage in STAGES[5:]:
+                    if planning_only and project.stage not in PLANNING_STAGES:
                         break
                     try:
                         await compiled.ainvoke({"stage": project.stage})
@@ -227,63 +274,7 @@ class Workflow:
                             },
                         )
                         break
-                if project.status == "complete" and not planning_only:
-                    self._publish_complete(project)
             return project
-
-    def enable_github_push(self, project_id: str, repository: str) -> None:
-        destination = github_repository(repository)
-        with self.store.lock(project_id):
-            project = self.store.get(project_id)
-            self._check_billing_mode(project)
-            previous = self.github_push_status(project_id)
-            if previous:
-                if previous["repository"] != destination:
-                    raise FactoryError("A different GitHub repository is already authorized")
-                return
-            record = {"repository": destination, "status": "pending"}
-            self.store.checkpoint(project, "github_push_enabled", record, {PUSH_ARTIFACT: record})
-
-    def github_push_status(self, project_id: str) -> dict[str, Any] | None:
-        if PUSH_ARTIFACT not in self.store.artifact_names(project_id):
-            return None
-        return self.store.artifact(project_id, PUSH_ARTIFACT)
-
-    def publish_github_checkpoint(self, project_id: str) -> dict[str, Any]:
-        with self.store.lock(project_id):
-            project = self.store.get(project_id)
-            self._check_billing_mode(project)
-            record = self.github_push_status(project_id)
-            if record is None:
-                raise FactoryError("Authorize a GitHub repository before publishing")
-            if project.status != "complete":
-                return record
-            with self.store.lock(f"workspace:{project.workspace}"):
-                self._publish_complete(project)
-            return self.store.artifact(project_id, PUSH_ARTIFACT)
-
-    def _publish_complete(self, project: Project) -> None:
-        previous = self.github_push_status(project.id)
-        if not previous or previous["status"] == "pushed":
-            return
-        repository = previous["repository"]
-        try:
-            record: dict[str, Any] = GitHubPushAgent(self.settings, self.store).publish(
-                project, repository
-            )
-        except (FactoryError, OSError, ValueError) as exc:
-            reason = (
-                redact(str(exc))
-                if isinstance(exc, FactoryError)
-                else "Could not verify the GitHub push"
-            )
-            record = {
-                "repository": repository,
-                "status": "blocked",
-                "reason": reason,
-                "commit": project.head,
-            }
-        self.store.checkpoint(project, "github_push_result", record, {PUSH_ARTIFACT: record})
 
     async def standalone(
         self, project_id: str, agent: str, objective: str, sources: list[Path]
@@ -314,6 +305,8 @@ class Workflow:
                         min(project.task_index, len(raw_tasks) - 1)
                     ]
                     evidence = self._evidence(project, task, ws)
+                if agent == "planner":
+                    self._add_architecture_proposals(project, evidence)
                 if part:
                     evidence.update(self._source_input(part))
                 result = await self._invoke(
@@ -324,6 +317,13 @@ class Workflow:
             key = f"standalone-{agent}.json"
             self.store.checkpoint(project, "standalone", {"agent": agent}, {key: results})
             return {"artifact": key, "results": results}
+
+    def handoff_release(
+        self, project_id: str, approval: ReleaseApproval | None
+    ) -> ReleaseCandidate:
+        from factory.handoff import verify_release_handoff
+
+        return verify_release_handoff(self, project_id, approval)
 
     def _check_billing_mode(self, project: Project) -> None:
         if project.subscription_mode != self.settings.subscriptions:
@@ -375,17 +375,39 @@ class Workflow:
         with self.store.lock(project_id):
             project = self.store.get(project_id)
             self.store.apply_control(project)
-            if action == "pause" and project.status == "ready":
+            previous = project.status
+            if action == "pause" and previous == "ready":
                 project.status = "paused"
-            elif action == "resume" and project.status in {"paused", "blocked"}:
-                project.status = "waiting" if project.gate else "ready"
+            elif action == "resume" and previous in {"paused", "blocked", "cancelled"}:
+                if previous == "cancelled":
+                    self._verify_cancelled_resume(project)
+                self.store.reconcile_dispatch(project.id)
+                project.status = "waiting" if project.gate or project.question else "ready"
                 project.stop_reason = None
-            elif action == "cancel" and project.status not in {"complete", "cancelled"}:
+            elif action == "cancel" and previous not in {"complete", "cancelled"}:
+                self.store.reconcile_dispatch(project.id)
                 project.status = "cancelled"
             else:
                 raise FactoryError(f"Cannot {action} a project in state {project.status}")
-            self.store.checkpoint(project, action)
+            self.store.checkpoint(project, action, {"previous": previous, "current": project.status, "stage": project.stage})
             return project
+
+    def _verify_cancelled_resume(self, project: Project) -> None:
+        self._check_billing_mode(project)
+        ws = Workspace(Path(project.workspace), self.settings.security)
+        with self.store.lock(f"workspace:{ws.root}"):
+            if project.stage in TEST_STAGES:
+                if Git(ws.root).identity() != (project.branch, project.head):
+                    raise FactoryError("Cancelled work cannot resume on a different Git baseline")
+            elif project.stage == "checkpoint":
+                if Git(ws.root).identity()[0] != project.branch or ws.snapshot() != project.inventory:
+                    raise FactoryError("Cancelled checkpoint cannot resume in a changed workspace")
+            else:
+                self._assert_snapshot(project, ws)
+            if project.stage in {*TEST_STAGES, "red", "validation", "review", "evaluation", "checkpoint", "checkpoint_architecture"}:
+                self._task_plan(project)
+            if project.gate and not project.pending_fingerprint:
+                raise FactoryError("Cancelled work cannot resume with an incomplete approval gate")
 
     def answer(self, project_id: str, text: str) -> Project:
         with self.store.lock(project_id):
@@ -410,6 +432,16 @@ class Workflow:
                 or project.pending_fingerprint != approval.fingerprint
             ):
                 raise FactoryError("Approval does not match the active gate and fingerprint")
+            artifacts = {f"approval-{approval.gate}.json": approval.model_dump()}
+            if approval.approved and approval.gate == "prd":
+                artifacts.update(self._approve_intake(project, approval))
+            if approval.approved and approval.gate == "checkpoint":
+                task = self._task_plan(project)[project.task_index]
+                ws = Workspace(Path(project.workspace), self.settings.security)
+                with self.store.lock(f"workspace:{ws.root}"):
+                    self._assert_snapshot(project, ws)
+                    if fingerprint(self._checkpoint_value(project, task)) != approval.fingerprint:
+                        raise FactoryError("Checkpoint approval does not match the current candidate revision")
             project.status = "ready" if approval.approved else "blocked"
             project.stop_reason = None if approval.approved else "Human rejected the approval"
             if approval.approved:
@@ -419,12 +451,10 @@ class Workflow:
                 project.gate = None
                 project.pending_fingerprint = None
                 project.section_index = 0
-            self.store.checkpoint(
-                project,
-                "approval",
-                approval.model_dump(),
-                {f"approval-{approval.gate}.json": approval.model_dump()},
-            )
+            decision = approval.model_dump()
+            if approval.gate == "checkpoint":
+                decision["task_state"] = (TaskState.APPROVED if approval.approved else TaskState.CHANGES_REQUESTED).value
+            self.store.checkpoint(project, "approval", decision, artifacts)
             return project
 
     def _get(self, project: Project, key: str, default: Any) -> Any:
@@ -487,6 +517,23 @@ class Workflow:
                 answers=answers,
             ),
         )
+        if project.candidate and not detached and result.question is None:
+            self.store.log(
+                project.id,
+                "agent_contribution",
+                role=role,
+                task=task.task_id if task else None,
+                stage=project.stage,
+                revision=self._revision(project),
+                outcome={
+                    "summary": result.summary,
+                    "payload_sha256": fingerprint(result.payload),
+                    "changes": [
+                        {"path": change.path, "sha256": digest(change.content.encode("utf-8"))}
+                        for change in result.changes
+                    ],
+                },
+            )
         if result.question and not detached:
             if project.question_count >= 20:
                 raise FactoryError("Project exceeded its resumable question limit")
@@ -502,9 +549,9 @@ class Workflow:
         project.question = None
         project.waiting_agent = None
         project.stage = stage
-        self.store.checkpoint(
-            project, "stage", {"stage": stage, "task_index": project.task_index}, artifacts
-        )
+        transition = (artifacts or {}).get("_correction-transition.json")
+        details = {"stage": stage, "task_index": project.task_index, **(transition or {})}
+        self.store.checkpoint(project, "task_transition" if transition else "stage", details, artifacts)
 
     def _gate(
         self, project: Project, label: str, value: Any, artifacts: dict[str, Any] | None = None
@@ -512,15 +559,10 @@ class Workflow:
         project.gate = label
         project.pending_fingerprint = fingerprint(value)
         project.status = "waiting"
-        self.store.checkpoint(
-            project,
-            "approval_required",
-            {
-                "gate": label,
-                "fingerprint": project.pending_fingerprint,
-            },
-            artifacts,
-        )
+        details = {"gate": label, "fingerprint": project.pending_fingerprint}
+        if label == "checkpoint":
+            details["task_state"] = TaskState.AWAITING_APPROVAL.value
+        self.store.checkpoint(project, "approval_required", details, artifacts)
 
     def _approval(self, project: Project, gate: str, value: Any) -> None:
         record = Approval.model_validate(self.store.artifact(project.id, f"approval-{gate}.json"))
@@ -541,39 +583,105 @@ class Workflow:
             await self._intent(project, ws)
         elif stage == "prd":
             await self._prd(project, ws)
+        elif stage == "supplement":
+            await self._reconcile_supplement(project, ws)
+        elif stage == "intake_intent":
+            await self._intake_intent(project, ws)
         elif stage == "ingestion":
             await self._ingest(project, ws)
         elif stage == "architecture":
             await self._architecture(project, ws)
         elif stage == "planning":
             await self._planning(project, ws)
+        elif stage == "checkpoint_architecture":
+            await self._checkpoint_architecture(project, ws)
         else:
             await self._task_step(project, ws)
 
+    def _intake_request(self, project: Project) -> str | None:
+        return self._get(project, "_prompt-intake-source.json", self._get(project, "request", None))
+
+    def _confirmed_intent(self, project: Project) -> dict[str, Any] | None:
+        return self._get(project, "_prompt-intake-intent.json", self._get(project, "intent.json", None))
+
     async def _intent(self, project: Project, ws: Workspace) -> None:
+        request = self._intake_request(project)
+        if request is None:
+            raise FactoryError("The prompt intake source is missing")
         intent = await self._invoke(
             project,
             ws,
             "intent",
-            "Confirm the initial product intent.",
-            {"source": self.store.artifact(project.id, "request")},
+            "Use grill-me to resolve consequential questions and record the confirmed product intent.",
+            {"source": request},
         )
         if intent:
             self._move(
                 project,
                 "prd",
-                {"INTENT.md": intent.payload["markdown"], "intent.json": intent.payload},
+                {
+                    "INTENT.md": intent.payload["markdown"],
+                    "intent.json": intent.payload,
+                    "_prompt-intake-source.json": request,
+                    "_prompt-intake-intent.json": intent.payload,
+                },
             )
+
+    async def _reconcile_supplement(self, project: Project, ws: Workspace) -> None:
+        original = self.store.artifact(project.id, "_supplement-original.json")
+        index = project.section_index
+        part = SourceSection.model_validate(original["sections"][index])
+        result = await self._invoke(
+            project,
+            ws,
+            "prd",
+            "Assess only this original PRD section against the supplemental instructions. "
+            "Flag changes to behavior, constraints, or acceptance criteria as material. "
+            "Describe conflicts in gaps and ask about unresolved disagreements. If applying a change, "
+            "return the full revised section and retain all unaffected requirements and IDs.",
+            {"source": {**self._source_input(part)["source"], "supplement": original["supplement"]}},
+        )
+        if not result:
+            return
+        verdict = PRDValidation.model_validate(result.payload)
+        if not verdict.accepted or verdict.ambiguities:
+            raise FactoryError("The supplemental instructions have unresolved PRD findings")
+        revised_text = redact(verdict.proposed_markdown or "").strip()
+        if verdict.material_changes and (not revised_text or revised_text == part.text):
+            raise FactoryError("A material supplement requires a distinct proposed PRD revision")
+        assessment = {"source": source_ref(part), **verdict.model_dump()}
+        reports = self._get(project, "SUPPLEMENT_ASSESSMENT.json", [])
+        reports.append(assessment)
+        candidate = self._get(project, "_supplement-proposal.json", [])
+        revision = part
+        if revised_text and revised_text != part.text:
+            revision = SourceSection(source="PROPOSED_PRD.md", locator=part.locator, text=revised_text)
+        candidate.append(revision.model_dump())
+        artifacts = {"SUPPLEMENT_ASSESSMENT.json": reports, "_supplement-proposal.json": candidate}
+        if index + 1 < len(original["sections"]):
+            project.section_index += 1
+            self.store.checkpoint(project, "supplement_section_assessed", {"index": index}, artifacts)
+            return
+        artifacts["source"] = candidate
+        if any(assessment["material_changes"] for assessment in reports):
+            artifacts["PROPOSED_PRD.md"] = "\n\n".join(section["text"] for section in candidate)
+        project.section_index = 0
+        self._move(project, "prd", artifacts)
+
 
     async def _prd(self, project: Project, ws: Workspace) -> None:
         sections = self._get(project, "source", [])
+        proposal = self._get(project, "_supplement-proposal.json", None)
+        if proposal is not None and sections != proposal:
+            raise FactoryError("The supplemental PRD proposal changed before validation")
         if not sections:
             generated = await self._invoke(
                 project,
                 ws,
                 "prd",
-                "Generate a complete PRD from approved intent.",
-                {"intent": self.store.artifact(project.id, "INTENT.md")},
+                "Use write-a-prd to draft a complete specification from the confirmed intent. "
+                "Reflect the confirmed decisions and keep their constraints in the proposed PRD.",
+                {"intent": self._confirmed_intent(project)},
             )
             if not generated:
                 return
@@ -591,6 +699,18 @@ class Workflow:
             self.store.checkpoint(
                 project, "prd_generated", artifacts={"source": sections, "PRD.md": markdown}
             )
+        revision = fingerprint(sections)
+        pinned = self._get(project, "_prd-validation-source.json", None)
+        if pinned is None:
+            artifacts: dict[str, Any] = {"_prd-validation-source.json": revision}
+            if project.section_index:
+                project.section_index = 0
+                artifacts["PRD_VALIDATION.json"] = []
+            self.store.checkpoint(
+                project, "prd_validation_revision_pinned", {"fingerprint": revision}, artifacts
+            )
+        elif pinned != revision:
+            raise FactoryError("The PRD changed during validation")
         index = project.section_index
         part = SourceSection.model_validate(sections[index])
         references = self._get(project, "references", [])
@@ -601,15 +721,44 @@ class Workflow:
             project,
             ws,
             "prd",
-            "Validate this section of the supplied PRD.",
-            self._source_input(part) | {"reference": reference},
+            "Validate this section of the supplied PRD. Use ambiguities for consequential "
+            "questions about intent. Verify that this revision faithfully reflects any confirmed "
+            "decisions. Report omissions or conflicts before approval.",
+            self._source_input(part)
+            | {"reference": reference, "intent": self._confirmed_intent(project)},
         )
         if result is None:
             return
+        verdict = PRDValidation.model_validate(result.payload)
+        if verdict.ambiguities and self._intake_request(project) is None:
+            clarification = {
+                "section": index,
+                "revision": fingerprint(sections),
+                "ambiguities": verdict.ambiguities,
+            }
+            previous = self._get(project, "_intake-ambiguity-resolved.json", None)
+            if previous is not None and previous["section"] == index:
+                raise FactoryError("The PRD remains ambiguous after intent clarification")
+            self._move(project, "intake_intent", {"_intake-ambiguity.json": clarification})
+            return
+        if not verdict.accepted or verdict.material_changes or verdict.ambiguities:
+            self.store.checkpoint(
+                project,
+                "prd_validation_rejected",
+                {"section": source_ref(part)},
+                {f"prd-rejection-{index}.json": verdict.model_dump()},
+            )
+            raise FactoryError("The PRD has unresolved validation findings")
         reports = self._get(project, "PRD_VALIDATION.json", [])
-        reports.append({"source": source_ref(part), **result.payload})
+        reports.append({"source": source_ref(part), **verdict.model_dump()})
         if index + 1 == len(sections):
-            self._gate(project, "prd", sections, {"PRD_VALIDATION.json": reports})
+            snapshot = self._intake_snapshot(project, sections, reports).model_dump()
+            self._gate(
+                project,
+                "prd",
+                snapshot,
+                {"PRD_VALIDATION.json": reports, "_validated-intake.json": snapshot},
+            )
         else:
             project.section_index += 1
             self.store.checkpoint(
@@ -619,25 +768,115 @@ class Workflow:
                 {"PRD_VALIDATION.json": reports},
             )
 
-    async def _ingest(self, project: Project, ws: Workspace) -> None:
+
+    async def _intake_intent(self, project: Project, ws: Workspace) -> None:
+        clarification = self.store.artifact(project.id, "_intake-ambiguity.json")
         sections = self._sections(project)
-        self._approval(project, "prd", [section.model_dump() for section in sections])
+        if clarification["revision"] != fingerprint([section.model_dump() for section in sections]):
+            raise FactoryError("The PRD changed while its ambiguity was being resolved")
+        part = sections[project.section_index]
+        result = await self._invoke(
+            project,
+            ws,
+            "intent",
+            "Resolve the recorded consequential ambiguities with the operator.",
+            {
+                "source": {
+                    **self._source_input(part)["source"],
+                    "ambiguities": clarification["ambiguities"],
+                },
+            },
+        )
+        if result is not None:
+            self._move(
+                project,
+                "prd",
+                {
+                    "INTENT.md": result.payload["markdown"],
+                    "intent.json": result.payload,
+                    "_intake-ambiguity-resolved.json": clarification,
+                },
+            )
+
+    def _intake_snapshot(
+        self, project: Project, sections: list[dict[str, Any]], reports: list[dict[str, Any]]
+    ) -> ValidatedIntake:
+        request = self._intake_request(project)
+        intent = self._confirmed_intent(project)
+        supplement = self._get(project, "_supplement-original.json", None)
+        if supplement is None:
+            original: IntakeSource | SupplementedIntakeSource = IntakeSource(
+                kind="document" if request is None else "prompt",
+                sections=[SourceSection.model_validate(item) for item in sections] if request is None else [],
+                request=request,
+            )
+        else:
+            original = SupplementedIntakeSource.model_validate({
+                "kind": "supplemented_document", **supplement,
+                "assessment": self.store.artifact(project.id, "SUPPLEMENT_ASSESSMENT.json"),
+            })
+        return ValidatedIntake(
+            project_id=project.id,
+            original_source=original,
+            confirmed_intent=IntakeIntent(
+                status="as_written" if intent is None else "confirmed",
+                intent=None if intent is None else Intent.model_validate(intent),
+            ),
+            validation=[IntakeValidation.model_validate(report) for report in reports],
+            approved_revision=IntakeRevision(
+                sections=[SourceSection.model_validate(item) for item in sections],
+                sha256=fingerprint(sections),
+            ),
+        )
+
+    def _approve_intake(self, project: Project, approval: Approval) -> dict[str, Any]:
+        stored = self._get(project, "_validated-intake.json", None)
+        if stored is None:
+            return {}
+        current = self._intake_snapshot(
+            project,
+            self.store.artifact(project.id, "source"),
+            self.store.artifact(project.id, "PRD_VALIDATION.json"),
+        ).model_dump()
+        if stored != current or fingerprint(current) != approval.fingerprint:
+            raise FactoryError("The validated PRD changed before approval")
+        record = IngestionRecord.model_validate({**current, "approval": approval.model_dump()})
+        return {"INGESTION_RECORD.json": record.model_dump()}
+
+    def _approved_intake_sections(self, project: Project) -> list[SourceSection]:
+        value = self._get(project, "INGESTION_RECORD.json", None)
+        if value is None:
+            sections = self._sections(project)
+            self._approval(project, "prd", [section.model_dump() for section in sections])
+            return sections
+        record = IngestionRecord.model_validate(value)
+        snapshot = record.model_dump(exclude={"approval"})
+        approval = Approval.model_validate(self.store.artifact(project.id, "approval-prd.json"))
+        if record.project_id != project.id or record.approval != approval:
+            raise FactoryError("The approved ingestion record does not match this project")
+        self._approval(project, "prd", snapshot)
+        return record.approved_revision.sections
+
+    async def _ingest(self, project: Project, ws: Workspace) -> None:
+        sections = self._approved_intake_sections(project)
         index = project.section_index
         part = sections[index]
         result = await self._invoke(
             project,
             ws,
             "ingestion",
-            "Derive vertical issues for this approved PRD section.",
+            "Derive independent end-to-end issues from this approved PRD section. "
+            "Keep every explicitly labeled REQ identifier. Quote nonfunctional constraints "
+            "from the section and mark shared versus issue scope. Describe intended and "
+            "blocked behavioral outcomes, boundaries, and human intervention.",
             self._source_input(part),
         )
         if result is None:
             return
         batch = Ingestion.model_validate(result.payload)
+        self._record_issue_scope(project, part, batch)
         prefix = f"S{index + 1}-"
         for req in batch.requirements:
-            if req.sources != [source_ref(part)]:
-                raise FactoryError("Ingestion returned an unverified source reference")
             req.id = prefix + req.id
         for issue in batch.issues:
             issue.id = prefix + issue.id
@@ -652,8 +891,32 @@ class Workflow:
             f"ingestion-{index}.json": batch.model_dump(),
             "REQUIREMENTS.json": requirements,
             "ISSUES.json": issues,
+            "ISSUE_COVERAGE.json": {"source": source_ref(part), "uncovered": []},
         }
         if index + 1 == len(sections):
+            intake = self._get(project, "INGESTION_RECORD.json", None)
+            if intake is None:
+                request = self._get(project, "request", None)
+                intent = self._get(project, "intent.json", None)
+                validation = self._get(project, "PRD_VALIDATION.json", [])
+            else:
+                request = intake["original_source"]["request"]
+                intent = intake["confirmed_intent"]["intent"]
+                validation = intake["validation"]
+            requirement_issues: dict[str, list[str]] = {item["id"]: [] for item in requirements}
+            for issue in issues:
+                for requirement_id in issue["requirement_ids"]:
+                    requirement_issues[requirement_id].append(issue["id"])
+            artifacts["INTAKE_PROVENANCE.json"] = {
+                "origin": "document" if request is None else "prompt",
+                "request_fingerprint": None if request is None else fingerprint(request),
+                "intent_fingerprint": None if intent is None else fingerprint(intent),
+                "approved_prd_fingerprint": fingerprint(
+                    [section.model_dump() for section in sections]
+                ),
+                "validation_fingerprint": fingerprint(validation),
+                "requirement_issues": requirement_issues,
+            }
             project.section_index = 0
             self._move(project, "architecture", artifacts)
         else:
@@ -662,14 +925,145 @@ class Workflow:
                 project, "ingested_section", {"section": source_ref(part)}, artifacts
             )
 
+
+    def _record_issue_scope(
+        self, project: Project, part: SourceSection, batch: Ingestion
+    ) -> None:
+        reference = source_ref(part)
+        requirements = {item.id: item for item in batch.requirements}
+        declared = declared_requirement_ids(part.text)
+        uncovered = sorted(declared - requirements.keys())
+        if uncovered:
+            self.store.checkpoint(
+                project,
+                "issue_coverage_incomplete",
+                {"source": reference, "uncovered": uncovered},
+                {"ISSUE_COVERAGE.json": {"source": reference, "uncovered": uncovered}},
+            )
+            raise FactoryError("Approved requirements are uncovered: " + ", ".join(uncovered))
+        intake = self._get(project, "INGESTION_RECORD.json", None)
+        intent_ref = (
+            "INGESTION_RECORD.json#confirmed_intent" if intake is not None else
+            "intent.json" if self._get(project, "intent.json", None) is not None else
+            "source"
+        )
+        normalized_source = " ".join(part.text.split()).casefold()
+        for requirement in batch.requirements:
+            if requirement.sources != [reference]:
+                raise FactoryError("Ingestion returned an unverified source reference")
+            if any(
+                " ".join(item.statement.split()).casefold() not in normalized_source
+                for item in requirement.constraints
+            ):
+                raise FactoryError("Ingestion returned a constraint outside the approved source")
+        for issue in batch.issues:
+            if issue.prd_references and issue.prd_references != [reference]:
+                raise FactoryError("Issue refers to an unapproved PRD source")
+            if issue.intent_reference and issue.intent_reference != intent_ref:
+                raise FactoryError("Issue refers to an unapproved intent record")
+            linked = [requirements[key] for key in issue.requirement_ids]
+            accepted_constraints = self._distinct_constraints(
+                item for requirement in linked for item in requirement.constraints
+            )
+            if any(constraint not in accepted_constraints for constraint in issue.constraints):
+                raise FactoryError("Issue refers to a constraint outside its approved requirements")
+            criteria = list(dict.fromkeys(item for requirement in linked for item in requirement.acceptance))
+            issue.outcome = issue.outcome or issue.title
+            issue.prd_references = [reference]
+            issue.intent_reference = intent_ref
+            issue.constraints = accepted_constraints
+            issue.acceptance_criteria = list(dict.fromkeys([*criteria, *issue.acceptance_criteria]))
+            issue.behavioral_tests = issue.behavioral_tests or criteria
+            if not issue.evaluation_scenarios:
+                issue.evaluation_scenarios = [
+                    IssueScenario(outcome="intended", exercise=issue.outcome, expected=criterion)
+                    for criterion in criteria
+                ]
+                issue.evaluation_scenarios.append(
+                    IssueScenario(
+                        outcome="blocked",
+                        exercise=f"Run the behavioral checks for {issue.outcome} with an unmet acceptance criterion.",
+                        expected="Validation fails and the issue remains open.",
+                    )
+                )
+            issue.boundaries = issue.boundaries or ["Implement the behavior of the linked requirements."]
+            issue.human_intervention = issue.human_intervention or [
+                "Require explicit task plan approval before implementation.",
+                "Escalate unresolved scope or exhausted repairs to the operator.",
+            ]
+
+    @staticmethod
+    def _distinct_constraints(items: Iterable[Constraint]) -> list[Constraint]:
+        return list({(item.kind, item.statement, item.scope): item for item in items}.values())
+
+    def _link_issue_tasks(
+        self, project: Project, batch: Ingestion, plan: Plan
+    ) -> dict[str, dict[str, Any]]:
+        all_requirements = [
+            Requirement.model_validate(item)
+            for item in self.store.artifact(project.id, "REQUIREMENTS.json")
+        ]
+        shared = self._distinct_constraints(
+            item for requirement in all_requirements for item in requirement.constraints
+            if item.scope == "shared"
+        )
+        tasks_by_issue = {
+            issue.id: [
+                task for task in plan.tasks
+                if set(task.requirement_ids).intersection(issue.requirement_ids)
+            ]
+            for issue in batch.issues
+        }
+        links = {}
+        for task in plan.tasks:
+            issues = [issue for issue in batch.issues if task in tasks_by_issue[issue.id]]
+            local = [
+                item
+                for requirement in batch.requirements
+                if requirement.id in task.requirement_ids
+                for item in requirement.constraints
+                if item.scope == "issue"
+            ]
+            constraints = self._distinct_constraints([*shared, *local])
+            needed = [
+                prerequisite.task_id
+                for issue in issues
+                for dependency in issue.dependencies
+                for prerequisite in tasks_by_issue[dependency]
+                if prerequisite.task_id != task.task_id
+            ]
+            task.dependencies = list(dict.fromkeys([*task.dependencies, *needed]))
+            for constraint in constraints:
+                criterion = f"Retain the {constraint.kind} constraint. {constraint.statement}"
+                if criterion not in task.acceptance_criteria:
+                    task.acceptance_criteria.append(criterion)
+            links[task.task_id] = {
+                "issue_ids": [issue.id for issue in issues],
+                "requirement_ids": task.requirement_ids,
+                "constraints": [item.model_dump() for item in constraints],
+            }
+        try:
+            plan.ordered()
+        except ValueError as exc:
+            raise FactoryError("The execution task order conflicts with issue dependencies") from exc
+        return links
+
     async def _architecture(self, project: Project, ws: Workspace) -> None:
         requirements = self.store.artifact(project.id, "REQUIREMENTS.json")
+        intake = self._get(project, "INTAKE_PROVENANCE.json", {})
         result = await self._invoke(
             project,
             ws,
             "architect",
-            "Design a bootstrap-compatible candidate.",
-            {"requirements": requirements, "workspace": sorted(project.inventory)},
+            "Design a bootstrap-compatible candidate. Cite the supplied bootstrap findings.",
+            {
+                "requirements": {
+                    "items": requirements,
+                    "bootstrap_findings": self._get(project, "references", []),
+                    "accepted_requirement_issues": intake.get("requirement_issues", {}),
+                },
+                "workspace": sorted(project.inventory),
+            },
         )
         if result:
             self._move(
@@ -683,6 +1077,179 @@ class Workflow:
                 },
             )
 
+    async def _checkpoint_architecture(self, project: Project, ws: Workspace) -> None:
+        tasks = self._task_plan(project)
+        if not project.candidate or not 0 < project.task_index <= len(tasks):
+            raise FactoryError("Architecture assessment requires a completed candidate task")
+        task = tasks[project.task_index - 1]
+        checkpoint_key = f"{task.task_id}-checkpoint.json"
+        commit = self.store.artifact(project.id, checkpoint_key)["commit"]
+        if not commit or commit != project.head:
+            raise FactoryError("Architecture assessment requires the current Git checkpoint")
+        assessment_key = f"{task.task_id}-architecture-assessment.json"
+        previous = self._get(project, assessment_key, None)
+        artifacts: dict[str, Any] = {}
+        if previous is not None:
+            if previous["commit"] != commit or previous["task_id"] != task.task_id:
+                raise FactoryError("Architecture assessment belongs to a different checkpoint")
+        else:
+            git = Git(ws.root)
+            changed = git.call(
+                "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit
+            ).decode()
+            links = [checkpoint_key, f"{task.task_id}-validation.json", "architecture.json"]
+            result = await self._invoke(
+                project,
+                ws,
+                "architect",
+                "Assess structural changes at the completed Git checkpoint. Cite the commit, "
+                "paths or supplied artifact links in the review. Put actionable recommendations "
+                "for operator planning in decisions. Leave decisions empty and explain the "
+                "no-change finding when the evidence warrants no change.",
+                {
+                    "requirements": {
+                        "task_id": task.task_id,
+                        "objective": task.objective,
+                        "requirement_ids": task.requirement_ids,
+                        "commit": commit,
+                        "artifacts": links,
+                    },
+                    "workspace": {
+                        "changed_paths": changed.rstrip("\0").split("\0") if changed else [],
+                        "paths": sorted(project.inventory),
+                    },
+                },
+            )
+            if result is None:
+                return
+            self._assert_snapshot(project, ws)
+            proposals = result.payload["decisions"]
+            artifacts[assessment_key] = {
+                "task_id": task.task_id,
+                "commit": commit,
+                "outcome": "proposed" if proposals else "no_change",
+                "evidence": links,
+                "assessment": result.payload,
+            }
+            if proposals:
+                artifacts[f"{task.task_id}-architecture-planning-proposal.json"] = {
+                    "assessment": assessment_key,
+                    "commit": commit,
+                    "proposals": proposals,
+                    "status": "pending_operator_review",
+                }
+        if project.task_index == len(tasks):
+            project.status = "complete"
+            artifacts["RUN_READINESS.json"] = self._run_readiness(project)
+        self._move(
+            project, "testing" if project.status == "ready" else "checkpoint", artifacts
+        )
+
+    def _run_readiness(self, project: Project) -> dict[str, Any]:
+        roles: dict[str, list[dict[str, Any]]] = {}
+        calls: dict[str, dict[str, Any]] = {}
+        pending = None
+        for record in self.store.records(project.id):
+            data = record.data
+            if record.kind == "agent":
+                pending = None
+            elif record.kind == "agent_contribution":
+                pending = record
+            elif record.kind in {"model", "model_failure"}:
+                role = data["agent"]
+                accounting = calls.setdefault(
+                    role,
+                    {
+                        "purpose": self.settings.agents.agents[role].responsibility,
+                        "attempts": 0,
+                        "successful": 0,
+                        "models": {},
+                    },
+                )
+                accounting["attempts"] += 1
+                accounting["successful"] += int(record.kind == "model")
+                model = data["model"]
+                accounting["models"][model] = accounting["models"].get(model, 0) + 1
+            elif pending is not None and data.get("recorded_artifacts"):
+                links = self._contribution_artifacts(pending.data, data["recorded_artifacts"])
+                if links:
+                    contribution = dict(pending.data)
+                    role = contribution.pop("role")
+                    roles.setdefault(role, []).append(
+                        {
+                            "audit_sequence": pending.sequence,
+                            "outcome_sequence": record.sequence,
+                            "artifacts": links,
+                            **contribution,
+                        }
+                    )
+                    pending = None
+        artifacts = set(self.store.artifact_names(project.id))
+        tasks = self._task_plan(project)
+        return {
+            "project_id": project.id,
+            "head": project.head,
+            "roles": roles,
+            "unobserved_roles": sorted(self.settings.agents.agents.keys() - roles.keys()),
+            "deterministic_validation": [
+                f"{task.task_id}-validation.json"
+                for task in tasks if f"{task.task_id}-validation.json" in artifacts
+            ],
+            "independent_evaluations": [
+                f"{task.task_id}-{role}.json"
+                for task in tasks for role in EVALUATORS
+                if f"{task.task_id}-{role}.json" in artifacts
+            ],
+            "inference": {
+                "by_role": calls,
+                "subscription_calls": self.store.subscription_calls(project.id),
+                "commercial_accounted_microusd": self.store.spent(project.id),
+            },
+        }
+
+    def _contribution_artifacts(self, contribution: dict[str, Any], names: list[str]) -> list[str]:
+        role = contribution["role"]
+        task = contribution["task"]
+        standard = {
+            "intent": ("intent.json",),
+            "prd": ("PRD.md", "PRD_VALIDATION.json"),
+            "ingestion": ("REQUIREMENTS.json", "ISSUES.json"),
+            "architect": ("architecture.json",),
+            "planner": ("TASKS.json",),
+        }
+        if role in standard:
+            return [
+                name for name in names
+                if name in standard[role]
+                or (role == "architect" and name.endswith("-architecture-assessment.json"))
+            ]
+        if role in {"integrator", "documentation", "overseer"}:
+            return [
+                name for name in names
+                if name.endswith(f"-{role}-{contribution['revision']}.json")
+            ]
+        if role == "reviewer":
+            return [name for name in names if name == f"{task}-review.json"]
+        paths = {"tester": "testing", "coder": "coding", "debugger": "debugging"}
+        expected = f"{task}-{paths[role]}-paths.json" if role in paths else f"{task}-{role}.json"
+        return [name for name in names if name == expected]
+
+    def _add_architecture_proposals(
+        self, project: Project, evidence: dict[str, Any]
+    ) -> None:
+        if not project.candidate:
+            return
+        proposals = [
+            self.store.artifact(project.id, key)
+            for key in self.store.artifact_names(project.id)
+            if key.endswith("-architecture-planning-proposal.json")
+        ]
+        if proposals:
+            evidence["architecture"] = {
+                "approved_decisions": self.store.artifact(project.id, "architecture.json")["decisions"],
+                "proposals_for_operator_review": proposals,
+            }
+
     async def _planning(self, project: Project, ws: Workspace) -> None:
         index = project.section_index
         batch = Ingestion.model_validate(self.store.artifact(project.id, f"ingestion-{index}.json"))
@@ -693,6 +1260,8 @@ class Workflow:
         }
         expected_ids = {item.id for item in batch.requirements}
         architecture = self.store.artifact(project.id, "architecture.json")
+        planning_context = {"architecture": architecture["decisions"]}
+        self._add_architecture_proposals(project, planning_context)
         result = await self._invoke(
             project,
             ws,
@@ -707,12 +1276,14 @@ class Workflow:
                             "id": item.id,
                             "covers": item.requirement_ids,
                             "depends_on": item.dependencies,
+                            "outcome": item.outcome,
+                            "constraints": [constraint.model_dump() for constraint in item.constraints],
                         }
                         for item in batch.issues
                     ],
                 },
                 "commands": commands,
-                "architecture": architecture["decisions"],
+                **planning_context,
                 "workspace": sorted(project.inventory),
             },
         )
@@ -723,33 +1294,76 @@ class Workflow:
         covered = {key for task in plan.tasks for key in task.requirement_ids}
         if covered != expected_ids:
             raise FactoryError("Planned tasks do not cover exactly the approved requirements")
+        links = self._link_issue_tasks(project, batch, plan)
         prior = self._get(project, "TASKS.json", [])
+        intake = self._get(project, "INGESTION_RECORD.json", None)
+        trace = self._get(
+            project,
+            "ISSUE_TASK_TRACE.json",
+            {
+                "intake_approval": None if intake is None else intake["approval"]["fingerprint"],
+                "intent_reference": None if intake is None else "INGESTION_RECORD.json#confirmed_intent",
+                "requirements": {},
+                "tasks": {},
+            },
+        )
+        for requirement in batch.requirements:
+            trace["requirements"][requirement.id] = {
+                "source": requirement.sources[0],
+                "module": f"S{index + 1}",
+                "issues": [
+                    item.id for item in batch.issues if requirement.id in item.requirement_ids
+                ],
+            }
         for task in plan.ordered():
             validate_task(task, ws)
+            trace["tasks"][prefix + task.task_id] = links[task.task_id]
             task.task_id = prefix + task.task_id
             task.dependencies = [prefix + key for key in task.dependencies]
-            if prior and not task.dependencies:
+            if prior and not task.dependencies and not any(
+                item["task_id"].startswith(prefix) for item in prior
+            ):
                 task.dependencies = [prior[-1]["task_id"]]
             prior.append(task.model_dump())
         combined = Plan.model_validate({"tasks": prior})
-        if index + 1 == len(self._sections(project)):
-            self._gate(
-                project, "plan", self._plan_fingerprint(project, combined), {"TASKS.json": prior}
-            )
+        artifacts = {"TASKS.json": prior, "ISSUE_TASK_TRACE.json": trace}
+        sections = (
+            self._approved_intake_sections(project)
+            if intake is not None or self._get(project, "_validated-intake.json", None) is not None
+            else self._sections(project)
+        )
+        if index + 1 == len(sections):
+            artifacts["EXECUTION_TRACE.json"] = {
+                "plan_trace": trace,
+                "task_order": [task.task_id for task in combined.ordered()],
+                "evaluator_roles": EVALUATORS,
+            }
+            self._gate(project, "plan", self._plan_fingerprint(project, combined, trace), artifacts)
         else:
             project.section_index += 1
-            self.store.checkpoint(
-                project, "planned_section", {"index": index}, {"TASKS.json": prior}
-            )
+            self.store.checkpoint(project, "planned_section", {"index": index}, artifacts)
 
-    def _plan_fingerprint(self, project: Project, plan: Plan) -> dict[str, Any]:
-        return {
+    def _plan_fingerprint(
+        self, project: Project, plan: Plan, trace: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        intake = self._get(project, "INGESTION_RECORD.json", None)
+        source = (
+            self.store.artifact(project.id, "source")
+            if intake is None
+            else intake["approved_revision"]["sections"]
+        )
+        value = {
             "tasks": plan.model_dump(),
-            "source": self.store.artifact(project.id, "source"),
+            "source": source,
             "architecture": self.store.artifact(project.id, "architecture.json"),
             "security": self.settings.security.model_dump(),
             "agents": self.settings.agents.model_dump(),
         }
+        if trace is None:
+            trace = self._get(project, "ISSUE_TASK_TRACE.json", None)
+        if trace is not None:
+            value["issue_task_trace"] = trace
+        return value
 
     def _task_plan(self, project: Project) -> list[AgentTask]:
         plan = Plan.model_validate({"tasks": self.store.artifact(project.id, "TASKS.json")})
@@ -786,7 +1400,20 @@ class Workflow:
             "changes": changed_files,
             "red": self._get(project, f"{key}-red.json", []),
             "validation": validation,
-            "repair": self._get(project, f"{key}-validation.json", []),
+            "repair": (
+                {
+                    "validation": self._get(project, f"{key}-validation.json", []),
+                    "review": self._get(project, f"{key}-review.json", {}),
+                    "integration": self._get(
+                        project, f"{key}-integrator-{self._revision(project)}.json", {}
+                    ),
+                    "oversight": self._get(
+                        project, f"{key}-overseer-{self._revision(project)}.json", {}
+                    ),
+                }
+                if project.candidate and project.stage == "debugging"
+                else self._get(project, f"{key}-validation.json", [])
+            ),
             "review": self._get(project, f"{key}-review.json", {}),
             "evaluations": {
                 role: self._get(project, f"{key}-{role}.json", {})
@@ -799,23 +1426,14 @@ class Workflow:
         tasks = self._task_plan(project)
         task = tasks[project.task_index]
         validate_task(task, ws)
+        self._claim_task(project, task)
         stage = project.stage
         if stage in TEST_STAGES:
             await self._mutate(project, task, ws)
         elif stage in {"red", "validation"}:
             self._validate(project, task, ws)
         elif stage == "review":
-            evidence = self._evidence(project, task, ws)
-            result = await self._invoke(
-                project, ws, "reviewer", "Independently review the task.", evidence, task
-            )
-            if result:
-                self.store.checkpoint(
-                    project, "review", artifacts={f"{task.task_id}-review.json": result.payload}
-                )
-                if blocked(Review.model_validate(result.payload)):
-                    raise FactoryError("Independent review reported blocking findings")
-                self._move(project, "evaluation")
+            await self._review_task(project, task, ws)
         elif stage == "evaluation":
             await self._evaluate(project, task, ws)
         elif stage == "checkpoint":
@@ -823,8 +1441,163 @@ class Workflow:
         else:
             raise FactoryError("Unknown workflow stage")
 
+    async def _candidate_support(
+        self, project: Project, task: AgentTask, ws: Workspace, role: str
+    ) -> bool:
+        revision = self._revision(project)
+        key = f"{task.task_id}-{role}-{revision}.json"
+        prior = self._get(project, key, None)
+        if prior is None:
+            evidence = self._evidence(project, task, ws)
+            evidence["task"] = task.model_dump()
+            evidence["architecture"] = self._get(project, "architecture.json", {})
+            result = await self._invoke(
+                project,
+                ws,
+                role,
+                f"Assess {task.task_id} at revision {revision} from the recorded evidence. "
+                "Return a result without changing the workspace.",
+                evidence,
+            )
+            if result is None:
+                return False
+            self._assert_snapshot(project, ws)
+            prior = result.payload
+            self.store.checkpoint(
+                project, "candidate_support", {"role": role, "task": task.task_id}, {key: prior}
+            )
+        if role == "integrator" and blocked(Review.model_validate(prior)):
+            self._repair_validation(project, task)
+            return False
+        return True
+
+    def _claim_task(self, project: Project, task: AgentTask) -> None:
+        prerequisites = {}
+        for dependency in task.dependencies:
+            checkpoint = self._get(project, f"{dependency}-checkpoint.json", None)
+            if not isinstance(checkpoint, dict) or not checkpoint.get("commit"):
+                raise FactoryError(f"Task prerequisite has no approved checkpoint: {dependency}")
+            prerequisites[dependency] = checkpoint["commit"]
+        claim = {
+            "task": task.task_id,
+            "requirement_ids": task.requirement_ids,
+            "plan_fingerprint": self.store.artifact(project.id, "approval-plan.json")["fingerprint"],
+            "baseline_head": project.head,
+            "prerequisites": prerequisites,
+        }
+        key = f"{task.task_id}-claim.json"
+        held = self._get(project, key, None)
+        if held is None:
+            self.store.checkpoint(project, "task_claimed", {"task": task.task_id}, {key: claim})
+        elif held != claim:
+            raise FactoryError("The held task claim does not match the approved task and Git baseline")
+
+    async def prefetch_ready_tests(self, project_id: str) -> list[str]:
+        """Prepare scoped tests for independent approved tasks without applying edits."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            self.store.apply_control(project)
+            if project.status != "ready" or project.stage != "testing":
+                return []
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self.store.reconcile_dispatch(project.id)
+                return await self._prefetch_ready_tests(project, ws)
+
+    @staticmethod
+    def _scopes_overlap(first: AgentTask, second: AgentTask) -> bool:
+        left = [scope.casefold().rstrip("/") for scope in first.allowed_paths]
+        right = [scope.casefold().rstrip("/") for scope in second.allowed_paths]
+        return any(a == b or a.startswith(b + "/") or b.startswith(a + "/") for a in left for b in right)
+
+    def _proposal_transition(
+        self, project: Project, task: AgentTask, current: TaskState, target: TaskState,
+        *, exit_ready: bool, entry_ready: bool,
+    ) -> None:
+        state = task_transition(current, target, exit_ready=exit_ready, entry_ready=entry_ready)
+        self.store.log(project.id, "task_transition", task=task.task_id, source=current.value,
+                       target=state.value, activity="test_proposal")
+
+    async def _prefetch_ready_tests(self, project: Project, ws: Workspace) -> list[str]:
+        self._assert_snapshot(project, ws)
+        tasks = self._task_plan(project)
+        if project.repairs or project.test_replay or project.task_index >= len(tasks):
+            return []
+        role = TEST_STAGES[project.stage]
+        model = self.settings.models.agents[role]
+        capacity = self.settings.models.models[model].concurrency
+        if capacity < 2:
+            return []
+        names = set(self.store.artifact_names(project.id))
+        ready: list[AgentTask] = []
+        for task in tasks[project.task_index:]:
+            if f"_journal-{task.task_id}-testing-0" in names:
+                continue
+            if any(not self._get(project, f"{dependency}-checkpoint.json", {}).get("commit")
+                   for dependency in task.dependencies):
+                continue
+            if any(self._scopes_overlap(task, item) for item in ready):
+                continue
+            validate_task(task, ws)
+            ready.append(task)
+        if len(ready) < 2:
+            return []
+        self.runner.check(ws)
+
+        async def propose(task: AgentTask) -> str | None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.settings.agents.agents[role].timeout_seconds
+            lease = self.store.reserve_dispatch(project.id, task.task_id, model, capacity)
+            while lease is None and loop.time() < deadline and not self.store.has_control_request(project.id):
+                await asyncio.sleep(0.05)
+                lease = self.store.reserve_dispatch(project.id, task.task_id, model, capacity)
+            if lease is None:
+                return None
+            try:
+                self._proposal_transition(project, task, TaskState.CREATED, TaskState.READY,
+                                          exit_ready=True, entry_ready=task in ready)
+                self._proposal_transition(project, task, TaskState.READY, TaskState.IN_PROGRESS,
+                                          exit_ready=task in ready, entry_ready=bool(lease))
+                self.store.log(project.id, "agent", agent=role, task=task.task_id, stage=project.stage,
+                               permissions=self.settings.agents.agents[role].tools)
+                agent = Agent(self.settings, self.store, self.router, project, ws, self.runner, role,
+                              allow_commands=True, proposal_only=True)
+                result = await agent.execute(task, AgentContext(project_id=project.id, objective=task.objective,
+                                                               task=task, evidence=self._evidence(project, task, ws), answers=[]))
+                if result.question:
+                    self._proposal_transition(project, task, TaskState.IN_PROGRESS, TaskState.BLOCKED,
+                                              exit_ready=True, entry_ready=bool(result.question))
+                    return None
+                self._check_changes(project, task, ws, role, result.changes)
+                self._assert_snapshot(project, ws)
+                self.store.checkpoint(
+                    project, "parallel_test_proposed", {"task": task.task_id, "revision": self._revision(project)},
+                    {f"_journal-{task.task_id}-testing-0": [change.model_dump() for change in result.changes]},
+                )
+                self._proposal_transition(project, task, TaskState.IN_PROGRESS, TaskState.VALIDATING,
+                                          exit_ready=bool(result.changes), entry_ready=True)
+                return task.task_id
+            except FactoryError as exc:
+                self.store.log(project.id, "parallel_test_deferred", task=task.task_id, reason=redact(str(exc)))
+                self._proposal_transition(project, task, TaskState.IN_PROGRESS, TaskState.BLOCKED,
+                                          exit_ready=True, entry_ready=True)
+                return None
+            finally:
+                self.store.release_dispatch(project.id, task.task_id, lease)
+
+        results: list[str] = []
+        for offset in range(0, len(ready), capacity):
+            results.extend(item for item in await asyncio.gather(*(propose(task) for task in ready[offset:offset + capacity]))
+                           if item is not None)
+        self._assert_snapshot(project, ws)
+        return results
+
     async def _mutate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         stage = project.stage
+        if project.candidate and stage == "debugging":
+            if not await self._candidate_support(project, task, ws, "overseer"):
+                return
         role = TEST_STAGES[stage]
         key = f"_journal-{task.task_id}-{stage}-{project.repairs}"
         objective = task.objective
@@ -835,6 +1608,12 @@ class Workflow:
                 "Repair the existing tests against the unchanged approved criteria. " + reason
             )
         journal = self._get(project, key, None)
+        if journal is None and stage == "testing":
+            await self._prefetch_ready_tests(project, ws)
+            self.store.apply_control(project)
+            if project.status != "ready":
+                return
+            journal = self._get(project, key, None)
         if journal is None:
             self._assert_snapshot(project, ws)
             if stage == "testing":
@@ -934,8 +1713,20 @@ class Workflow:
                     result=result.model_dump(),
                 )
         key = f"{task.task_id}-{project.stage}.json"
+        revision = self._revision(project)
         record = {key: [result.model_dump() for result in results]}
-        self.store.checkpoint(project, "validation_recorded", {"task": task.task_id}, record)
+        latest = f"_{key.removesuffix('.json')}-revision.json"
+        prior_revision = self._get(project, latest, None)
+        if prior_revision and prior_revision != revision:
+            archive = f"{task.task_id}-{project.stage}-{prior_revision}.json"
+            record[archive] = self.store.artifact(project.id, key)
+        record[latest] = revision
+        if not red and "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
+            record.update(self._revision_verdict(project, task, "validation", record[key]))
+            record[f"{task.task_id}-source-{revision}.json"] = self._execution_source_changes(project)
+        self.store.checkpoint(
+            project, "validation_recorded", {"task": task.task_id, "revision": revision}, record
+        )
         if red:
             test_paths = self.store.artifact(project.id, f"{task.task_id}-testing-paths.json")
             if not all(
@@ -949,16 +1740,100 @@ class Workflow:
                 )
             self._move(project, "validation" if project.test_replay else "coding")
             return
-        if all(item.passed for item in results):
+        if project.candidate or all(item.passed for item in results):
             self._move(project, "review")
-        elif project.repairs < min(task.retry_limit, self.settings.router.routing.max_retries):
-            project.repairs += 1
-            self._move(project, "debugging")
         else:
-            raise FactoryError("Mandatory validation failed after bounded repairs")
+            self._repair_validation(project, task)
+
+    def _repair_validation(self, project: Project, task: AgentTask, *, cause: str = "validation") -> None:
+        limit = min(task.retry_limit, self.settings.router.routing.max_retries)
+        evidence = {
+            "task": task.task_id, "revision": self._revision(project), "cause": cause,
+            "repairs": project.repairs, "limit": limit,
+        }
+        if project.repairs >= limit:
+            escalation = {**evidence, "state": TaskState.ESCALATED.value}
+            name = f"{task.task_id}-correction-escalation.json"
+            if self._get(project, name, None) != escalation:
+                self.store.checkpoint(project, "correction_escalated", escalation, {name: escalation})
+            message = ("Independent review reported blocking findings" if cause == "review"
+                       else "Mandatory validation failed after bounded repairs")
+            raise FactoryError(message)
+        project.repairs += 1
+        if cause == "validation":
+            self._move(project, "debugging")
+            return
+        self._move(project, "debugging", {
+            "_correction-transition.json": {
+                **evidence, "repairs": project.repairs,
+                "source": TaskState.CHANGES_REQUESTED.value, "target": TaskState.RETRYING.value,
+            },
+        })
+
+    def _revision(self, project: Project) -> str:
+        return fingerprint({"head": project.head, "inventory": project.inventory})
+
+    def _execution_source_changes(self, project: Project) -> dict[str, str | None]:
+        return {
+            path: project.inventory.get(path)
+            for path in sorted(project.baseline.keys() | project.inventory.keys())
+            if project.baseline.get(path) != project.inventory.get(path)
+        }
+
+    def _revision_verdict(
+        self, project: Project, task: AgentTask, phase: str, value: dict[str, Any] | list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        key = f"{task.task_id}-{phase}"
+        record: dict[str, Any] = {f"{key}.json": value}
+        if project.candidate or "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
+            revision = self._revision(project)
+            record[f"_{key}-revision.json"] = revision
+            record[f"{key}-{revision}.json"] = value
+        return record
+
+    def _current_validation(self, project: Project, task: AgentTask) -> list[Validation]:
+        self._require_evidence_revision(project, task, "validation")
+        return [
+            Validation.model_validate(item)
+            for item in self.store.artifact(project.id, f"{task.task_id}-validation.json")
+        ]
+
+    def _require_evidence_revision(self, project: Project, task: AgentTask, phase: str) -> None:
+        marker = self._get(project, f"_{task.task_id}-{phase}-revision.json", None)
+        if marker != self._revision(project):
+            raise FactoryError(f"Candidate {phase} evidence does not match the current revision")
+
+    async def _review_task(self, project: Project, task: AgentTask, ws: Workspace) -> None:
+        validation = self._current_validation(project, task) if project.candidate else None
+        evidence = self._evidence(project, task, ws)
+        result = await self._invoke(
+            project, ws, "reviewer", "Independently review the task.", evidence, task
+        )
+        if result is None:
+            return
+        self.store.checkpoint(
+            project, "review", artifacts=self._revision_verdict(project, task, "review", result.payload)
+        )
+        if validation is not None and (
+            not validation or not all(run.passed for run in validation)
+        ):
+            self._repair_validation(project, task)
+            return
+        if blocked(Review.model_validate(result.payload)):
+            self._repair_validation(project, task, cause="review")
+            return
+        self._move(project, "evaluation")
 
     async def _evaluate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         role = EVALUATORS[project.eval_index]
+        if project.candidate:
+            self._require_green_review(project, task)
+            for completed_role in EVALUATORS[: project.eval_index]:
+                self._require_evidence_revision(project, task, completed_role)
+            if project.eval_index == 0:
+                for supporting_role in ("integrator", "documentation"):
+                    if not await self._candidate_support(project, task, ws, supporting_role):
+                        return
         evidence = self._evidence(project, task, ws)
         objective = (
             "Evaluate readiness before the human checkpoint. Checkpoint approval is expected "
@@ -1026,8 +1901,20 @@ class Workflow:
         if not result:
             return
         evaluation = Evaluation.model_validate(result.payload)
-        record = {f"{task.task_id}-{role}.json": result.payload}
+        record = self._revision_verdict(project, task, role, result.payload)
         self.store.checkpoint(project, "evaluated", {"role": role, "task": task.task_id}, record)
+        self._require_passing_evaluation(task, role, evaluation)
+        if role == "final_evaluator":
+            checkpoint = self._checkpoint_value(project, task)
+            project.stage = "checkpoint"
+            self._gate(project, "checkpoint", checkpoint)
+        else:
+            project.eval_index += 1
+            self._move(project, "evaluation")
+
+    def _require_passing_evaluation(
+        self, task: AgentTask, role: str, evaluation: Evaluation
+    ) -> None:
         covered = set(evaluation.covered_requirements)
         required = set(task.requirement_ids)
         if (
@@ -1036,25 +1923,36 @@ class Workflow:
             or (role in {"functional_evaluator", "final_evaluator"} and covered != required)
         ):
             raise FactoryError(f"{role} reported a blocking result or incomplete traceability")
-        if role == "final_evaluator":
-            project.stage = "checkpoint"
-            self._gate(project, "checkpoint", self._checkpoint_value(project, task))
-        else:
-            project.eval_index += 1
-            self._move(project, "evaluation")
+
+    def _require_green_review(self, project: Project, task: AgentTask) -> None:
+        validation = self._current_validation(project, task)
+        if not validation or not all(run.passed for run in validation):
+            raise FactoryError("Candidate revision has no passing mandatory checks")
+        self._require_evidence_revision(project, task, "review")
+        review = Review.model_validate(self.store.artifact(project.id, f"{task.task_id}-review.json"))
+        if blocked(review):
+            raise FactoryError("Candidate revision has no passing independent review")
 
     def _checkpoint_value(self, project: Project, task: AgentTask) -> dict[str, Any]:
+        if project.candidate:
+            self._require_green_review(project, task)
+            for role in EVALUATORS:
+                self._require_evidence_revision(project, task, role)
+        evaluations = {
+            role: self.store.artifact(project.id, f"{task.task_id}-{role}.json")
+            for role in EVALUATORS
+        }
+        if project.candidate:
+            for role, evidence in evaluations.items():
+                self._require_passing_evaluation(task, role, Evaluation.model_validate(evidence))
         value = {
             "task": task.task_id,
             "inventory": project.inventory,
             "head": project.head,
             "validation": self.store.artifact(project.id, f"{task.task_id}-validation.json"),
             "review": self.store.artifact(project.id, f"{task.task_id}-review.json"),
-            "final": self.store.artifact(project.id, f"{task.task_id}-final_evaluator.json"),
-            "evaluation": [
-                self.store.artifact(project.id, f"{task.task_id}-{role}.json")
-                for role in EVALUATORS[:-1]
-            ],
+            "final": evaluations["final_evaluator"],
+            "evaluation": [evaluations[role] for role in EVALUATORS[:-1]],
         }
         supplemental = self._get(project, f"{task.task_id}-operator-verification.json", None)
         if supplemental and supplemental.get("candidate_inventory") == project.inventory:
@@ -1091,16 +1989,36 @@ class Workflow:
             ):
                 raise FactoryError("The branch advanced outside the approved Git checkpoint")
             commit = head
+        artifacts: dict[str, Any] = {f"{task.task_id}-checkpoint.json": {"commit": commit}}
+        if "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
+            revision = self._revision(project)
+            phases = {
+                "source": self._execution_source_changes(project),
+                "validation": value["validation"],
+                "review": value["review"],
+                **dict(zip(EVALUATORS[:-1], value["evaluation"], strict=True)),
+                "final_evaluator": value["final"],
+            }
+            artifacts.update({f"{task.task_id}-{phase}-{revision}.json": receipt for phase, receipt in phases.items()})
+            artifacts[f"_{task.task_id}-execution-checkpoint.json"] = {
+                "commit": commit, "revision": revision,
+                "evidence": {phase: fingerprint(receipt) for phase, receipt in phases.items()},
+            }
         project.head = commit
         project.baseline = project.inventory.copy()
         project.task_index += 1
         project.repairs = 0
         project.test_replay = 0
         project.eval_index = 0
-        if project.task_index == len(tasks):
+        if project.candidate:
+            next_stage = "checkpoint_architecture"
+        elif project.task_index == len(tasks):
             project.status = "complete"
-        self._move(
-            project,
-            "testing" if project.status == "ready" else "checkpoint",
-            {f"{task.task_id}-checkpoint.json": {"commit": commit}},
-        )
+            next_stage = "checkpoint"
+        else:
+            next_stage = "testing"
+        if project.candidate and project.task_index == len(tasks):
+            from factory.handoff import RELEASE_ARTIFACT, release_candidate
+
+            artifacts[RELEASE_ARTIFACT] = release_candidate(project, task, commit, value).model_dump()
+        self._move(project, next_stage, artifacts)

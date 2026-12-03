@@ -205,23 +205,11 @@ class Git:
             }
         )
 
-    def call(
-        self,
-        *args: str,
-        optional: bool = False,
-        allowed_exit_codes: tuple[int, ...] = (0,),
-        **kwargs: Any,
-    ) -> bytes:
-        result = self.run(*args, **kwargs)
-        if result.returncode not in allowed_exit_codes and not optional:
-            raise FactoryError(f"Git {args[0]} failed ({result.returncode})")
-        return result.stdout if result.returncode in allowed_exit_codes else b""
-
-    def run(self, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    def call(self, *args: str, optional: bool = False, **kwargs: Any) -> bytes:
         env = self.env | kwargs.pop("extra_env", {})
         with tempfile.TemporaryDirectory(prefix="factory-empty-hooks-") as hooks:
             try:
-                return subprocess.run(
+                result = subprocess.run(
                     [
                         "git",
                         "-c",
@@ -242,6 +230,9 @@ class Git:
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise FactoryError("Git is unavailable or timed out") from exc
+        if result.returncode and not optional:
+            raise FactoryError(f"Git {args[0]} failed ({result.returncode})")
+        return result.stdout if result.returncode == 0 else b""
 
     def identity(self) -> tuple[str, str | None]:
         top = self.call("rev-parse", "--show-toplevel").decode().strip()

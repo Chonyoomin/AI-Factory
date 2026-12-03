@@ -1,10 +1,12 @@
 # GitHub push agent
 
-The orchestrator invokes this deterministic agent after the last human-approved task checkpoint. Enable it for a project with `factory run PROJECT --publish-github OWNER/REPOSITORY`. The repository must be the project's `origin` on GitHub. Register a separate candidate branch. The agent checks that branch against the live `main` tip, then pushes the approved commit to the candidate branch and records a comparison link. Merging the branch requires a separate GitHub action.
+Use these publishing commands from the trusted operator checkout.
+
+The orchestrator invokes this deterministic agent after the last human-approved task checkpoint by default. Enable it with `factory run PROJECT --publish-github OWNER/REPOSITORY`. Add `--publish-each-task` to publish after each approved task checkpoint. The repository must be the project's `origin` on GitHub. The agent checks the separate candidate branch against live `main`, pushes the approved commit to the candidate branch and records a comparison link. Merging the private candidate requires a separate GitHub action.
 
 The report records the target commit and reports `conflict_free`, `conflicts`, or `already_in_target`. A conflict can be reviewed on the published branch. The check uses Git's merge engine. GitHub still enforces branch protection, reviews, and status checks when the branch is submitted for merge.
 
-The hosted public mirror checks the complete public snapshot and publishes it on a separate branch. It then fast-forwards public `main` to that verified commit if the branch can merge cleanly and the base has stayed current.
+The split-repository publisher scans the public snapshot of each approved checkpoint and publishes it on a separate public branch. It then fast-forwards public `main` if the branch can merge cleanly and the base has stayed current. Only paths selected by the trusted public file list can be exported.
 
 The agent reads this policy from the trusted bootstrap configuration, never from the candidate worktree. It checks each outgoing commit, including files removed by later commits, and rejects ignored paths, credentials, private markers, unsupported Git entries, and binaries without a reviewed hash. Git ignore rules keep local artifacts out of routine staging. Forced staging still triggers the publishing check.
 
@@ -64,4 +66,4 @@ approved_binaries: {}
 
 If a push is blocked, `factory report PROJECT` includes the publishing result. Resolve the finding and rerun `factory run PROJECT`. Failed publication leaves the approved local checkpoint available. If a secret was committed, deleting it in a later commit will still block the push. Remove the exposure from the outgoing history through the operator's Git workflow.
 
-For a pipeline supervised by a previous frozen bootstrap, use `factory github-push PROJECT --repository OWNER/REPOSITORY` from the updated operator checkout with the pipeline's existing state directory. Before completion this records the destination. After completion this command verifies the final checkpoint and runs the same guard.
+For a pipeline supervised by a previous frozen bootstrap, run `factory github-push PROJECT --repository OWNER/REPOSITORY --each-task` from the updated operator checkout with the pipeline's existing state directory. This records the cadence and publishes the latest approved checkpoint, if one exists.
