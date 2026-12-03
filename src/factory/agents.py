@@ -345,7 +345,10 @@ class Agent:
         )
         requested = {key: context.evidence[key] for key in spec.context if key in context.evidence}
         evidence: dict[str, Any] = {}
-        limits = self.settings.router.effort_profiles[self.settings.router.agents[self.id]]
+        router = self.settings.router
+        adaptive = router.adaptive_effort.get(self.id)
+        ceiling = adaptive.maximum if adaptive and adaptive.enabled else router.agents[self.id]
+        limits = router.effort_profiles[ceiling]
         payload: dict[str, Any] = {
             "objective": context.objective,
             "evidence": evidence,
@@ -372,6 +375,8 @@ class Agent:
             selected = compact(value, max(40, budget // (len(optional) - index) - 40))
             evidence[key] = selected
             budget -= len(encode(selected).encode("utf-8")) + len(key) + 4
+        if "routing_context" in context.evidence:
+            payload["routing_context"] = context.evidence["routing_context"]
         invalid = 0
         for _ in range(MAX_ROUNDS):
             response = await self.router.infer(self.project, self.id, instructions, payload, schema)

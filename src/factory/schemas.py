@@ -274,6 +274,20 @@ class Usage(Contract):
     estimated_cost_microusd: int | None = Field(default=None, ge=0)
 
 
+class RouteAssessment(Contract):
+    complexity: Literal["low", "medium", "high"]
+    uncertainty: Literal["low", "medium", "high"]
+
+
+class RouteDecision(RouteAssessment):
+    tier: Literal[0, 1, 2, 3]
+    risk: Literal["low", "medium", "high"]
+    model: str | None
+    effort: str | None
+    max_input_tokens: int = 0
+    max_output_tokens: int = 0
+
+
 class ModelRequest(Contract):
     instructions: Text
     prompt: Text

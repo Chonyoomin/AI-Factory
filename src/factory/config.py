@@ -169,11 +169,32 @@ class RoutePolicy(Contract):
     max_retries: int = Field(ge=0, le=3)
 
 
+class AdaptiveEffort(Contract):
+    enabled: bool = False
+    minimum: Literal["minimal", "low", "medium", "high", "maximum"]
+    maximum: Literal["minimal", "low", "medium", "high", "maximum"]
+
+    @model_validator(mode="after")
+    def check_order(self) -> "AdaptiveEffort":
+        levels = ("minimal", "low", "medium", "high", "maximum")
+        if levels.index(self.minimum) > levels.index(self.maximum):
+            raise ValueError("Adaptive effort minimum exceeds its maximum")
+        return self
+
+
 class RouterConfig(Contract):
     version: Literal[1]
     effort_profiles: dict[Identifier, Effort]
     agents: dict[Identifier, Identifier]
     routing: RoutePolicy
+    adaptive_effort: dict[Identifier, AdaptiveEffort] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_adaptive_effort(self) -> "RouterConfig":
+        for role, policy in self.adaptive_effort.items():
+            if role not in self.agents or {policy.minimum, policy.maximum} - self.effort_profiles.keys():
+                raise ValueError("Adaptive effort refers to an unknown role or profile")
+        return self
 
 
 class CommandSpec(Contract):

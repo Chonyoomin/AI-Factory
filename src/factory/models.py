@@ -2,14 +2,14 @@ import asyncio
 import ipaddress
 import json
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 
-from factory.config import FactoryError, ModelSpec, Settings, env_value
+from factory.config import Effort, FactoryError, ModelSpec, Settings, env_value
 from factory.persistence import Project, Store, clean, redact
-from factory.schemas import ModelRequest, ModelResponse, Usage
+from factory.schemas import ModelRequest, ModelResponse, RouteAssessment, RouteDecision, Usage
 
 
 class ProviderError(FactoryError):
@@ -316,6 +316,175 @@ class Router:
             key: asyncio.Semaphore(spec.concurrency) for key, spec in settings.models.models.items()
         }
 
+    async def decide_route(
+        self, project: Project, agent: str, payload: dict[str, Any], *,
+        deterministic: bool = False, model_override: str | None = None, input_bound: int = 0,
+    ) -> RouteDecision:
+        if deterministic:
+            return RouteDecision(tier=0, risk="low", complexity="low", uncertainty="low", model=None, effort=None)
+        assignment = self.settings.models.agents[agent]
+        model = model_override or assignment
+        if model not in self.settings.models.models:
+            raise FactoryError("Unknown model assignment")
+        spec = self.settings.models.models[model]
+        supervisory = model != assignment and spec.commercial
+        if supervisory and not project.external_models:
+            raise FactoryError("Supervisory routing requires project authorization")
+        task = payload.get("task") or {}
+        context = payload.get("evidence", {}).get("routing_context") or payload.get("routing_context") or {}
+        paths = task.get("allowed_paths", [])
+        dependencies = task.get("dependencies", [])
+        criteria = task.get("acceptance_criteria", [])
+        risk = "high" if context.get("security_sensitive") or any(
+            path.casefold().startswith((".github/", "configs/security", "src/factory/security")) for path in paths
+        ) else "low"
+        workload = len(paths) + len(dependencies) + max(0, len(criteria) - 1)
+        complexity = "high" if context.get("architectural_impact") or workload >= 6 else "medium" if workload >= 3 else "low"
+        missing = bool(context.get("missing_context"))
+        uncertainty = "high" if missing else "medium" if context.get("prior_failures") else "low"
+        tier: Literal[0, 1, 2, 3] = 3 if supervisory else 1
+        if missing and not supervisory:
+            tier = 2
+            assessment = await self._local_assessment(project, agent, risk, workload, uncertainty)
+            if assessment is not None:
+                complexity, uncertainty = assessment.complexity, assessment.uncertainty
+        config = self.settings.router
+        effort = config.agents[agent]
+        adaptive = config.adaptive_effort.get(agent)
+        if adaptive and adaptive.enabled:
+            names = ["minimal", "low", "medium", "high", "maximum"]
+            minimum, maximum = names.index(adaptive.minimum), names.index(adaptive.maximum)
+            target = names.index(max((complexity, uncertainty, risk), key=names.index))
+            available = [profile for profile in names[minimum:maximum + 1]
+                         if profile in config.effort_profiles and config.effort_profiles[profile].max_input_tokens >= input_bound]
+            if available:
+                effort = min(available, key=lambda profile: abs(names.index(profile) - target))
+            else:
+                raise FactoryError("No authorized effort profile fits the context")
+        limits = config.effort_profiles[effort]
+        return RouteDecision(tier=tier, risk=risk, complexity=complexity, uncertainty=uncertainty,
+                             model=model, effort=effort, max_input_tokens=limits.max_input_tokens,
+                             max_output_tokens=limits.max_output_tokens)
+
+    async def _local_assessment(
+        self, project: Project, agent: str, risk: str, workload: int, uncertainty: str,
+    ) -> RouteAssessment | None:
+        local = next((name for name in self.adapters if not self.settings.models.models[name].commercial
+                      and self.settings.models.models[name].structured), None)
+        if local is None:
+            return None
+        spec = self.settings.models.models[local]
+        request = ModelRequest(
+            instructions="Classify complexity and uncertainty using only the supplied observations. Return JSON.",
+            prompt=json.dumps({"risk": risk, "scope_and_dependency_count": workload, "uncertainty": uncertainty}),
+            schema_=provider_schema(RouteAssessment.model_json_schema()),
+            effort="minimal", max_output_tokens=256,
+        )
+        try:
+            if capacity(spec) < 1536:
+                return None
+            async with asyncio.timeout(min(10, spec.timeout_seconds)):
+                async with self.slots[local]:
+                    response = await self.adapters[local].generate(request)
+            if ((response.usage.input_tokens or 0) > 1280 or
+                    (response.usage.output_tokens or 0) > request.max_output_tokens):
+                raise ValueError("Local classification exceeded its token bounds")
+            assessment = RouteAssessment.model_validate_json(response.content)
+        except (FactoryError, TimeoutError, ValueError) as exc:
+            self.store.log(project.id, "routing_classification_unresolved", agent=agent,
+                           model=local, failure=type(exc).__name__)
+            return None
+        self.store.log(project.id, "routing_classification", agent=agent, model=local,
+                       usage=response.usage.model_dump(), assessment=assessment.model_dump())
+        return assessment
+
+    def compare_routes(
+        self,
+        project: Project,
+        agent: str,
+        input_bound: int,
+        *,
+        model_override: str | None = None,
+        dispatch_effort: str | None = None,
+    ) -> list[dict[str, Any]]:
+        config = self.settings.router
+        primary = model_override or self.settings.models.agents[agent]
+        fallback = (
+            config.routing.fallback_models.get(agent) if config.routing.allow_commercial_fallback else None
+        )
+        names = list(dict.fromkeys(name for name in (primary, fallback) if name is not None))
+        history = self.store.records(project.id)
+        remaining = project.budget_microusd - self.store.spent(project.id)
+        used_calls = sum(self.store.subscription_calls(project.id).values())
+        max_retries = min(self.settings.agents.agents[agent].retries, config.routing.max_retries)
+        adaptive = config.adaptive_effort.get(agent)
+        order = ("minimal", "low", "medium", "high", "maximum")
+        efforts = (config.agents[agent],)
+        if dispatch_effort is not None:
+            efforts = (dispatch_effort,)
+        elif adaptive and adaptive.enabled:
+            efforts = order[order.index(adaptive.minimum):order.index(adaptive.maximum) + 1]
+
+        options = []
+        for name in names:
+            trials = [record for record in history if record.data.get("model") == name
+                      and record.kind in {"model", "model_failure"}]
+            timings = [elapsed for record in trials if isinstance(
+                elapsed := record.data.get("duration_ms", record.data.get("elapsed_ms")), (int, float)
+            )]
+            latency = sum(timings) / len(timings) if timings else None
+            success = sum(record.kind == "model" for record in trials) / len(trials) if trials else None
+            for effort in efforts:
+                try:
+                    spec = self.settings.models.models[name]
+                    limits = config.effort_profiles[effort]
+                except KeyError as exc:
+                    raise FactoryError("Unknown route configuration") from exc
+                try:
+                    output, context, cost = self._route_capacity(
+                        project, name, spec, limits, input_bound, remaining, used_calls
+                    )
+                except FactoryError:
+                    if name == primary and dispatch_effort is not None:
+                        raise
+                    continue
+                options.append({
+                    "model": name, "effort": effort, "input_tokens": input_bound,
+                    "output_tokens": output, "context_capacity": context, "max_retries": max_retries,
+                    "commercial_microusd": cost, "uses_subscription": spec.subscription,
+                    "observed_latency_ms": latency, "observed_success_rate": success,
+                })
+        return options
+
+    def _route_capacity(
+        self, project: Project, name: str, spec: ModelSpec, limits: Effort,
+        input_bound: int, remaining: int, used_calls: int,
+    ) -> tuple[int, int, int]:
+        if name not in self.adapters:
+            raise FactoryError("Unknown model assignment")
+        if self.settings.subscriptions and spec.commercial and not spec.subscription:
+            raise FactoryError("The subscription profile cannot execute usage-billed API calls")
+        if not spec.structured:
+            raise FactoryError("The assigned model does not support structured output")
+        if spec.commercial and not project.external_models:
+            raise FactoryError("Commercial inference and workspace egress require operator opt-in")
+        context = capacity(spec)
+        output = min(limits.max_output_tokens, context - input_bound - spec.managed_input_tokens)
+        if input_bound > limits.max_input_tokens or output <= 0:
+            raise FactoryError("The assigned model context cannot fit the routed request")
+        if spec.subscription and used_calls >= project.subscription_call_limit:
+            raise FactoryError("Subscription call allowance exhausted")
+        cost = 0
+        if spec.commercial and not spec.subscription:
+            price_in, price_out = spec.input_microusd_per_token, spec.output_microusd_per_token
+            if price_in is None or price_out is None or not (price_in or price_out):
+                raise FactoryError("Configure nonzero commercial token rates before running this model")
+            cost = input_bound * price_in + output * price_out
+            if cost > remaining:
+                raise FactoryError("Commercial model budget exhausted")
+        return output, context, cost
+
+
     async def infer(
         self,
         project: Project,
@@ -327,19 +496,6 @@ class Router:
         model_override: str | None = None,
     ) -> ModelResponse:
         config = self.settings.router
-        effort = config.agents[agent]
-        limits = config.effort_profiles[effort]
-        primary = model_override or self.settings.models.agents[agent]
-        choices = [primary]
-        fallback = config.routing.fallback_models.get(agent)
-        if config.routing.allow_commercial_fallback and fallback and fallback != primary:
-            fallback_spec = self.settings.models.models[fallback]
-            if not (
-                self.settings.subscriptions
-                and fallback_spec.commercial
-                and not fallback_spec.subscription
-            ):
-                choices.append(fallback)
         safe_instructions = redact(instructions)
         safe_payload = json.dumps(clean(payload), ensure_ascii=False, separators=(",", ":"))
         clean_schema = provider_schema(schema)
@@ -354,39 +510,26 @@ class Router:
             )
             + 192
         )
+        decision = await self.decide_route(project, agent, payload, model_override=model_override, input_bound=input_bound)
+        assert decision.model is not None and decision.effort is not None
+        effort = decision.effort
+        limits = config.effort_profiles[effort]
         if input_bound > limits.max_input_tokens:
-            raise FactoryError(
-                f"{agent} context exceeds its configured input profile ({input_bound})"
-            )
+            raise FactoryError(f"{agent} context exceeds its configured input profile ({input_bound})")
+        options = self.compare_routes(
+            project, agent, input_bound, model_override=decision.model, dispatch_effort=effort
+        )
+        self.store.log(
+            project.id, "routing_decision", agent=agent, eligible_options=options, **decision.model_dump()
+        )
         agent_spec = self.settings.agents.agents[agent]
         error: ProviderError | None = None
-        for key in choices:
-            if key not in self.adapters:
-                raise FactoryError("Unknown model assignment")
+        for option in options:
+            key = option["model"]
             spec = self.settings.models.models[key]
-            if self.settings.subscriptions and spec.commercial and not spec.subscription:
-                raise FactoryError("The subscription profile cannot execute usage-billed API calls")
-            if not spec.structured:
-                raise FactoryError("The assigned model does not support structured output")
-            output_limit = min(
-                limits.max_output_tokens, capacity(spec) - input_bound - spec.managed_input_tokens
-            )
-            if output_limit <= 0:
-                raise FactoryError("The assigned model context cannot fit the routed request")
-            if spec.commercial and not project.external_models:
-                raise FactoryError(
-                    "Commercial inference and workspace egress require operator opt-in"
-                )
+            output_limit = option["output_tokens"]
             price_in, price_out = spec.input_microusd_per_token, spec.output_microusd_per_token
-            if (
-                spec.commercial
-                and not spec.subscription
-                and (price_in is None or price_out is None or not (price_in or price_out))
-            ):
-                raise FactoryError(
-                    "Configure nonzero commercial token rates before running this model"
-                )
-            for attempt in range(min(config.routing.max_retries, agent_spec.retries) + 1):
+            for attempt in range(option["max_retries"] + 1):
                 async with self.slots[key]:
                     reservation = None
                     if spec.subscription:

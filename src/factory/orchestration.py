@@ -1420,6 +1420,10 @@ class Workflow:
                 for role in EVALUATORS[: project.eval_index]
             },
             "approvals": {"prd": True, "plan": True, "checkpoint": False},
+            "routing_context": {
+                "missing_context": project.stage in {"review", "evaluation"} and not validation,
+                "prior_failures": project.repairs,
+            },
         }
 
     async def _task_step(self, project: Project, ws: Workspace) -> None:
@@ -1431,6 +1435,8 @@ class Workflow:
         if stage in TEST_STAGES:
             await self._mutate(project, task, ws)
         elif stage in {"red", "validation"}:
+            decision = await self.router.decide_route(project, task.agent_id, {}, deterministic=True)
+            self.store.log(project.id, "routing_decision", agent=task.agent_id, **decision.model_dump())
             self._validate(project, task, ws)
         elif stage == "review":
             await self._review_task(project, task, ws)
