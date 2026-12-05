@@ -11,6 +11,7 @@ from factory.agents import OUTPUTS, Agent
 from factory.config import FactoryError, Settings
 from factory.documents import declared_requirement_ids, load_sections
 from factory.execution import DockerRunner, RecoverableFailure
+from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
@@ -30,6 +31,8 @@ from factory.schemas import (
     IntakeValidation,
     Intent,
     IssueScenario,
+    MemoryQuery,
+    MemoryRecord,
     Plan,
     PRDValidation,
     ReleaseApproval,
@@ -132,11 +135,17 @@ class Workflow:
         store: Store,
         runner: DockerRunner | None = None,
         router: Router | None = None,
+        *,
+        memory_backend: MemoryBackend | None = None,
     ):
         self.settings = settings
         self.store = store
         self.runner = runner or DockerRunner()
         self.router = router or Router(settings, store)
+        self.memory_backend = memory_backend if memory_backend is not None else SQLiteMemoryBackend(store)
+
+    def retrieve_memory(self, project_id: str, query: MemoryQuery) -> list[MemoryRecord]:
+        return self.memory_backend.search(project_id, query)[:query.limit]
 
     def register(
         self,

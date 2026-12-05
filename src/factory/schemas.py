@@ -387,6 +387,25 @@ class CommercialRoutingPolicy(Contract):
         return self
 
 
+MemoryKind = Literal[
+    "requirement", "prd", "decision", "interface", "convention", "dependency", "limitation", "feature",
+    "failure_signature", "attempt", "fix", "review_finding", "regression", "routing",
+]
+
+
+class MemoryRecord(Contract):
+    kind: MemoryKind
+    source_id: Identifier
+    text: str = Field(min_length=1, max_length=12000)
+    task_id: Identifier | None = None
+
+
+class MemoryQuery(Contract):
+    text: str = Field(default="", max_length=1200)
+    kinds: list[MemoryKind] = Field(default_factory=list, max_length=14)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class ModelRequest(Contract):
     instructions: Text
     prompt: Text

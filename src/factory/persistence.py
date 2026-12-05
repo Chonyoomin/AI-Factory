@@ -14,8 +14,9 @@ from uuid import uuid4
 from pydantic import Field
 
 from factory.config import FactoryError
+from factory.memory import audit_record, checkpoint_records, normalize
 from factory.schemas import (
-    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ExecutionRecord, Identifier, Plan, WorkingMemory,
+    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, Plan, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -134,6 +135,11 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS commercial_routing (
                     project TEXT PRIMARY KEY, policy TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory_record (
+                    project TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
+                    record TEXT NOT NULL, searchable TEXT NOT NULL,
+                    PRIMARY KEY(project, kind, source_id)
                 );
                 CREATE TABLE IF NOT EXISTS control (
                     project TEXT PRIMARY KEY, action TEXT NOT NULL
@@ -261,6 +267,56 @@ class Store:
             if project.candidate and artifacts:
                 details = {**details, "recorded_artifacts": sorted(artifacts)}
             self._log(conn, project.id, kind, details)
+            if artifacts:
+                self._checkpoint_memory(conn, project.id, kind, details, artifacts)
+
+    def put_memory(self, project_id: str, record: MemoryRecord) -> None:
+        if not project_id.strip():
+            raise FactoryError("A project namespace is required for memory")
+        with self.connect() as conn:
+            self._put_memory(conn, project_id, record)
+
+    @staticmethod
+    def _put_memory(conn: sqlite3.Connection, project: str, record: MemoryRecord) -> None:
+        value = MemoryRecord.model_validate(clean(record.model_dump()))
+        searchable = normalize(" ".join((value.kind, value.source_id, value.task_id or "", value.text)))
+        conn.execute(
+            "INSERT INTO memory_record VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(project, kind, source_id) DO UPDATE SET record=excluded.record, searchable=excluded.searchable",
+            (project, value.kind, value.source_id, value.model_dump_json(), searchable),
+        )
+
+    def search_memory(self, project_id: str, query: MemoryQuery) -> list[MemoryRecord]:
+        conditions = ["project = ?"]
+        arguments: list[str | int] = [project_id]
+        text = normalize(query.text)
+        if text:
+            conditions.append("instr(searchable, ?) > 0")
+            arguments.append(text)
+        if query.kinds:
+            conditions.append("kind IN (" + ",".join("?" for _ in query.kinds) + ")")
+            arguments.extend(query.kinds)
+        arguments.append(query.limit)
+        with self.connect() as conn:
+            rows = conn.execute("SELECT record FROM memory_record WHERE " + " AND ".join(conditions)
+                                + " ORDER BY kind, source_id LIMIT ?", arguments)
+            return [MemoryRecord.model_validate_json(row[0]) for row in rows]
+
+    def _checkpoint_memory(
+        self, conn: sqlite3.Connection, project: str, event: str, data: dict[str, Any], artifacts: dict[str, Any],
+    ) -> None:
+        completed = [name.removesuffix("-checkpoint.json") for name, value in artifacts.items()
+                     if name.endswith("-checkpoint.json") and isinstance(value, dict) and value.get("commit")]
+        tasks = []
+        if completed or (event == "approval" and data.get("gate") == "plan" and data.get("approved")):
+            row = conn.execute("SELECT value FROM artifact WHERE project = ? AND name = 'TASKS.json'", (project,)).fetchone()
+            tasks = json.loads(row[0]) if row else []
+        fixed = {task for task in completed if conn.execute(
+            "SELECT 1 FROM artifact WHERE project = ? AND name GLOB ? LIMIT 1",
+            (project, f"_journal-{task}-debugging-*"),
+        ).fetchone()}
+        for record in checkpoint_records(event, data, artifacts, tasks, fixed):
+            self._put_memory(conn, project, record)
 
     def _artifacts(self, conn: sqlite3.Connection, project: str, artifacts: dict[str, Any]) -> None:
         conn.executemany(
@@ -442,10 +498,14 @@ class Store:
             )
 
     def _log(self, conn: sqlite3.Connection, project: str, kind: str, data: dict[str, Any]) -> None:
-        conn.execute(
+        sanitized = clean(data)
+        cursor = conn.execute(
             "INSERT INTO audit(project,time,kind,value) VALUES (?,?,?,?)",
-            (project, datetime.now(UTC).isoformat(), kind, encode(clean(data))),
+            (project, datetime.now(UTC).isoformat(), kind, encode(sanitized)),
         )
+        record = audit_record(int(cursor.lastrowid or 0), kind, sanitized)
+        if record is not None:
+            self._put_memory(conn, project, record)
 
     def records(self, project: str) -> list[ExecutionRecord]:
         with self.connect() as conn:
