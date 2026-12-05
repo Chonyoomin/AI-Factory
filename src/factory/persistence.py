@@ -15,7 +15,7 @@ from pydantic import Field
 
 from factory.config import FactoryError
 from factory.schemas import (
-    BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, Contract, ExecutionRecord, Identifier,
+    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, Contract, ExecutionRecord, Identifier, Plan, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -180,12 +180,48 @@ class Store:
             finally:
                 operate(False)
 
-    def get(self, project_id: str) -> Project:
-        with self.connect() as conn:
-            row = conn.execute("SELECT value FROM project WHERE id = ?", (project_id,)).fetchone()
+    @staticmethod
+    def _project_row(conn: sqlite3.Connection, project_id: str) -> Project:
+        row = conn.execute("SELECT value FROM project WHERE id = ?", (project_id,)).fetchone()
         if row is None:
             raise FactoryError(f"Unknown project {project_id}")
         return Project.model_validate_json(row[0])
+
+    def get(self, project_id: str) -> Project:
+        with self.connect() as conn:
+            return self._project_row(conn, project_id)
+
+    def working_memory(self, project_id: str) -> WorkingMemory:
+        return self.restore_checkpoint(project_id)[1]
+
+    def restore_checkpoint(self, project_id: str) -> tuple[Project, WorkingMemory]:
+        """Materialize workflow position and evidence from a single durable read snapshot."""
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            project = self._project_row(conn, project_id)
+
+            def read(name: str) -> Any:
+                row = conn.execute("SELECT value FROM artifact WHERE project = ? AND name = ?",
+                                   (project_id, name)).fetchone()
+                return json.loads(row[0]) if row is not None else None
+
+            tasks = read("TASKS.json")
+            ordered = Plan.model_validate({"tasks": tasks}).ordered() if tasks else []
+            active = ordered[project.task_index].task_id if 0 <= project.task_index < len(ordered) else None
+            approval = None
+            if project.stage == "checkpoint" and project.gate is None:
+                decision = read("approval-checkpoint.json")
+                if decision is not None:
+                    approval = Approval.model_validate(decision)
+            memory = WorkingMemory(
+                project_id=project.id, active_task=active, last_checkpoint=project.head,
+                status=project.status, stage=project.stage, gate=project.gate,
+                pending_fingerprint=project.pending_fingerprint, approval=approval,
+                repair_count=project.repairs, test_replays=project.test_replay,
+                evaluation_index=project.eval_index,
+            )
+            return project, memory
+
 
     def register(self, project: Project, artifacts: dict[str, Any]) -> None:
         with self.connect() as conn:

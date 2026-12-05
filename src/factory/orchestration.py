@@ -226,7 +226,7 @@ class Workflow:
 
     async def run(self, project_id: str, *, planning_only: bool = False) -> Project:
         with self.store.lock(project_id):
-            project = self.store.get(project_id)
+            project, memory = self.store.restore_checkpoint(project_id)
             self._check_billing_mode(project)
             self.store.apply_control(project)
             if project.stage == "source":
@@ -238,6 +238,10 @@ class Workflow:
             workspace = Workspace(Path(project.workspace), self.settings.security)
             with self.store.lock(f"workspace:{workspace.root}"):
                 self.store.reconcile_dispatch(project.id)
+                if memory.active_task:
+                    self.store.log(project.id, "working_memory_restored", task=memory.active_task,
+                                   stage=memory.stage, checkpoint=memory.last_checkpoint,
+                                   repair_count=memory.repair_count)
                 graph = StateGraph(GraphState)
 
                 def node(stage: str) -> Any:

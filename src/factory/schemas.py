@@ -350,6 +350,20 @@ class BudgetReservation(Contract):
     usage: dict[BudgetMetric, int]
 
 
+class WorkingMemory(Contract):
+    project_id: Identifier
+    active_task: Identifier | None = None
+    last_checkpoint: str | None = None
+    status: str
+    stage: str
+    gate: str | None = None
+    pending_fingerprint: str | None = None
+    approval: Approval | None = None
+    repair_count: int
+    test_replays: int
+    evaluation_index: int
+
+
 class ModelRequest(Contract):
     instructions: Text
     prompt: Text
