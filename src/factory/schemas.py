@@ -326,6 +326,30 @@ class RouteDecision(RouteAssessment):
     max_output_tokens: int = 0
 
 
+BudgetScope = Literal["global", "project", "agent", "task", "request"]
+BudgetMetric = Literal["local_runtime_ms", "commercial_calls", "commercial_cost_microusd", "tokens", "retries"]
+
+
+class BudgetContext(Contract):
+    project: Identifier
+    agent: Identifier
+    task: Identifier | None = None
+    request: Identifier
+
+    def scopes(self) -> dict[BudgetScope, str]:
+        result: dict[BudgetScope, str] = {
+            "global": "*", "project": self.project, "agent": self.agent, "request": self.request,
+        }
+        if self.task is not None:
+            result["task"] = f"{self.project}/{self.task}"
+        return result
+
+
+class BudgetReservation(Contract):
+    id: str
+    usage: dict[BudgetMetric, int]
+
+
 class ModelRequest(Contract):
     instructions: Text
     prompt: Text

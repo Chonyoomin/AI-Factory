@@ -12,7 +12,7 @@ from factory.config import FactoryError, Settings
 from factory.documents import declared_requirement_ids, load_sections
 from factory.execution import DockerRunner, RecoverableFailure
 from factory.models import ProviderError, Router
-from factory.persistence import Busy, Project, Store, encode, fingerprint, redact
+from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
     AgentContext,
     AgentResult,
@@ -266,6 +266,16 @@ class Workflow:
                         break
                     try:
                         await compiled.ainvoke({"stage": project.stage})
+                    except BudgetExhausted as exc:
+                        project = self.store.get(project_id)
+                        self.store.apply_control(project)
+                        if project.status == "ready":
+                            project.status = "paused"
+                            project.stop_reason = str(exc)
+                            self.store.checkpoint(project, "budget_exhausted", {
+                                "stage": project.stage, "scope": exc.scope, "metric": exc.metric,
+                            })
+                        break
                     except (FactoryError, OSError) as exc:
                         project = self.store.get(project_id)
                         if isinstance(exc, RecoverableFailure) and project.candidate and project.stage in RECOVERABLE_STAGES:

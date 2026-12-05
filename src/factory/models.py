@@ -4,13 +4,14 @@ import json
 from time import monotonic
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
 from factory.config import Effort, FactoryError, ModelSpec, Settings, env_value
 from factory.execution import RecoverableFailure
-from factory.persistence import Project, Store, clean, redact
-from factory.schemas import ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
+from factory.persistence import BudgetExhausted, Project, Store, clean, redact
+from factory.schemas import BudgetContext, BudgetMetric, ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
 
 
 class ProviderError(FactoryError):
@@ -321,9 +322,64 @@ class Router:
             key: asyncio.Semaphore(spec.concurrency) for key, spec in settings.models.models.items()
         }
 
+    @staticmethod
+    def _budget_context(project: Project, agent: str, payload: dict[str, Any]) -> BudgetContext:
+        task = payload.get("task")
+        task_id = task.get("task_id") if isinstance(task, dict) else None
+        return BudgetContext(project=project.id, agent=agent, task=task_id, request=f"request-{uuid4().hex}")
+
+    async def _budgeted_generate(
+        self, project: Project, context: BudgetContext, key: str, request: ModelRequest,
+        *, input_bound: int, timeout: float, retry: bool = False,
+    ) -> ModelResponse:
+        spec = self.settings.models.models[key]
+        price_in = spec.input_microusd_per_token or 0
+        price_out = spec.output_microusd_per_token or 0
+        tokens = input_bound + spec.managed_input_tokens + request.max_output_tokens
+        estimate: dict[BudgetMetric, int] = {"tokens": tokens}
+        if spec.commercial:
+            estimate["commercial_calls"] = 1
+            if not spec.subscription:
+                estimate["commercial_cost_microusd"] = input_bound * price_in + request.max_output_tokens * price_out
+        else:
+            estimate["local_runtime_ms"] = max(1, round(timeout * 1000))
+        if retry:
+            estimate["retries"] = 1
+        scoped = self.store.reserve_budget(context, estimate, clamp_runtime=True)
+        legacy = None
+        try:
+            if spec.subscription:
+                self.store.reserve_subscription(project, key)
+            elif spec.commercial:
+                legacy = self.store.reserve(project, estimate["commercial_cost_microusd"])
+        except FactoryError:
+            self.store.settle_budget(scoped, dict.fromkeys(scoped.usage, 0))
+            raise
+
+        started = monotonic()
+        observed: dict[BudgetMetric, int] = {}
+        local_ms = scoped.usage.get("local_runtime_ms")
+        try:
+            async with asyncio.timeout(local_ms / 1000 if local_ms is not None else timeout):
+                response = await self.adapters[key].generate(request)
+            usage = response.usage
+            if usage.input_tokens is not None and usage.output_tokens is not None:
+                observed["tokens"] = usage.input_tokens + usage.output_tokens
+                if legacy is not None:
+                    cost = usage.input_tokens * price_in + usage.output_tokens * price_out
+                    usage.estimated_cost_microusd = cost
+                    self.store.settle(project, legacy, cost)
+                    observed["commercial_cost_microusd"] = cost
+            return response
+        finally:
+            if local_ms is not None:
+                observed["local_runtime_ms"] = round((monotonic() - started) * 1000)
+            self.store.settle_budget(scoped, observed)
+
     async def decide_route(
         self, project: Project, agent: str, payload: dict[str, Any], *,
         deterministic: bool = False, model_override: str | None = None, input_bound: int = 0,
+        budget: BudgetContext | None = None,
     ) -> RouteDecision:
         if deterministic:
             return RouteDecision(tier=0, risk="low", complexity="low", uncertainty="low", model=None, effort=None)
@@ -350,7 +406,8 @@ class Router:
         tier: Literal[0, 1, 2, 3] = 3 if supervisory else 1
         if missing and not supervisory:
             tier = 2
-            assessment = await self._local_assessment(project, agent, risk, workload, uncertainty)
+            budget = budget or self._budget_context(project, agent, payload)
+            assessment = await self._local_assessment(project, agent, risk, workload, uncertainty, budget)
             if assessment is not None:
                 complexity, uncertainty = assessment.complexity, assessment.uncertainty
         config = self.settings.router
@@ -373,6 +430,7 @@ class Router:
 
     async def _local_assessment(
         self, project: Project, agent: str, risk: str, workload: int, uncertainty: str,
+        budget: BudgetContext,
     ) -> RouteAssessment | None:
         local = next((name for name in self.adapters if not self.settings.models.models[name].commercial
                       and self.settings.models.models[name].structured), None)
@@ -388,13 +446,15 @@ class Router:
         try:
             if capacity(spec) < 1536:
                 return None
-            async with asyncio.timeout(min(10, spec.timeout_seconds)):
-                async with self.slots[local]:
-                    response = await self.adapters[local].generate(request)
+            async with self.slots[local]:
+                response = await self._budgeted_generate(project, budget, local, request, input_bound=1280,
+                                                         timeout=min(10, spec.timeout_seconds))
             if ((response.usage.input_tokens or 0) > 1280 or
                     (response.usage.output_tokens or 0) > request.max_output_tokens):
                 raise ValueError("Local classification exceeded its token bounds")
             assessment = RouteAssessment.model_validate_json(response.content)
+        except BudgetExhausted:
+            raise
         except (FactoryError, TimeoutError, ValueError) as exc:
             self.store.log(project.id, "routing_classification_unresolved", agent=agent,
                            model=local, failure=type(exc).__name__)
@@ -542,7 +602,9 @@ class Router:
             )
             + 192
         )
-        decision = await self.decide_route(project, agent, payload, model_override=model_override, input_bound=input_bound)
+        budget = self._budget_context(project, agent, payload)
+        decision = await self.decide_route(project, agent, payload, model_override=model_override,
+                                           input_bound=input_bound, budget=budget)
         assert decision.model is not None and decision.effort is not None
         effort = recovery.effort if recovery else decision.effort
         limits = config.effort_profiles[effort]
@@ -561,56 +623,33 @@ class Router:
         )
         agent_spec = self.settings.agents.agents[agent]
         error: ProviderError | None = None
+        dispatches = 0
         for option in options:
             key = option["model"]
             spec = self.settings.models.models[key]
             output_limit = option["output_tokens"]
-            price_in, price_out = spec.input_microusd_per_token, spec.output_microusd_per_token
             for attempt in range(1 if recovery else option["max_retries"] + 1):
                 async with self.slots[key]:
                     if recovery:
                         self.store.apply_control(project)
                         if project.status != "ready":
                             raise RecoverableFailure("tool_failure", "Recovery dispatch was stopped by operator control")
-                    reservation = None
-                    if spec.subscription:
-                        self.store.reserve_subscription(project, key)
-                    elif spec.commercial:
-                        assert price_in is not None and price_out is not None
-                        reservation = self.store.reserve(
-                            project,
-                            input_bound * price_in + output_limit * price_out,
-                        )
                     started = monotonic()
+                    dispatches += 1
                     try:
-                        async with asyncio.timeout(
-                            min(spec.timeout_seconds, agent_spec.timeout_seconds)
-                        ):
-                            response = await self.adapters[key].generate(
-                                ModelRequest(
-                                    instructions=safe_instructions,
-                                    prompt=safe_payload,
-                                    schema_=clean_schema,
-                                    effort=effort,
-                                    max_output_tokens=output_limit,
-                                )
-                            )
+                        response = await self._budgeted_generate(
+                            project, budget, key,
+                            ModelRequest(instructions=safe_instructions, prompt=safe_payload,
+                                         schema_=clean_schema, effort=effort, max_output_tokens=output_limit),
+                            input_bound=input_bound, timeout=min(spec.timeout_seconds, agent_spec.timeout_seconds),
+                            retry=dispatches > 1,
+                        )
                     except TimeoutError:
                         error = ProviderError("Model generation timed out", retryable=True)
                     except ProviderError as exc:
                         error = exc
                     else:
                         usage = response.usage
-                        if (
-                            reservation is not None
-                            and usage.input_tokens is not None
-                            and usage.output_tokens is not None
-                        ):
-                            assert price_in is not None and price_out is not None
-                            usage.estimated_cost_microusd = (
-                                usage.input_tokens * price_in + usage.output_tokens * price_out
-                            )
-                            self.store.settle(project, reservation, usage.estimated_cost_microusd)
                         self.store.log(
                             project.id,
                             "model",

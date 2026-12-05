@@ -8,13 +8,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
 from pydantic import Field
 
 from factory.config import FactoryError
-from factory.schemas import Contract, ExecutionRecord, Identifier
+from factory.schemas import (
+    BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, Contract, ExecutionRecord, Identifier,
+)
 
 SECRET_PATTERNS = (
     re.compile(
@@ -80,6 +82,13 @@ class Project(Contract):
     baseline: dict[str, str] = Field(default_factory=dict)
 
 
+class BudgetExhausted(FactoryError):
+    def __init__(self, scope: BudgetScope, metric: BudgetMetric):
+        self.scope = scope
+        self.metric = metric
+        super().__init__(f"Budget exhausted for {scope} scope: {metric}")
+
+
 class Busy(FactoryError):
     pass
 
@@ -109,6 +118,19 @@ class Store:
                 CREATE TABLE IF NOT EXISTS dispatch_reservation (
                     project TEXT NOT NULL, task TEXT NOT NULL, model TEXT NOT NULL, lease TEXT NOT NULL,
                     PRIMARY KEY (project, task)
+                );
+                CREATE TABLE IF NOT EXISTS scoped_budget_limit (
+                    scope TEXT NOT NULL, scope_key TEXT NOT NULL, metric TEXT NOT NULL,
+                    maximum INTEGER NOT NULL CHECK(maximum >= 0),
+                    PRIMARY KEY(scope, scope_key, metric)
+                );
+                CREATE TABLE IF NOT EXISTS scoped_budget_usage (
+                    scope TEXT NOT NULL, scope_key TEXT NOT NULL, metric TEXT NOT NULL,
+                    amount INTEGER NOT NULL CHECK(amount >= 0),
+                    PRIMARY KEY(scope, scope_key, metric)
+                );
+                CREATE TABLE IF NOT EXISTS scoped_budget_reservation (
+                    id TEXT PRIMARY KEY, context TEXT NOT NULL, usage TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS control (
                     project TEXT PRIMARY KEY, action TEXT NOT NULL
@@ -399,6 +421,104 @@ class Store:
     def spent(self, project: str) -> int:
         with self.connect() as conn:
             return self._spent(conn, project)
+
+    def set_budget_limit(self, scope: BudgetScope, key: str, metric: BudgetMetric, maximum: int) -> None:
+        if scope not in get_args(BudgetScope) or not key or (scope == "global" and key != "*"):
+            raise FactoryError("Invalid budget scope or key")
+        self._budget_units({metric: maximum})
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO scoped_budget_limit VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(scope, scope_key, metric) DO UPDATE SET maximum=excluded.maximum",
+                (scope, key, metric, maximum),
+            )
+
+    def budget_usage(self, scope: BudgetScope, key: str, metric: BudgetMetric) -> int:
+        with self.connect() as conn:
+            return self._budget_used(conn, scope, key, metric)
+
+    def reserve_budget(
+        self, context: BudgetContext, increments: dict[BudgetMetric, int], *, clamp_runtime: bool = False,
+    ) -> BudgetReservation:
+        self._budget_units(increments)
+        usage = {metric: amount for metric, amount in increments.items() if amount}
+        reservation = uuid4().hex
+        scopes = context.scopes()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for scope, key in scopes.items():
+                for metric, amount in usage.items():
+                    ceiling = self._budget_limit(conn, scope, key, metric)
+                    if ceiling is None:
+                        continue
+                    remaining = ceiling - self._budget_used(conn, scope, key, metric)
+                    if amount <= remaining:
+                        continue
+                    if clamp_runtime and metric == "local_runtime_ms" and remaining > 0:
+                        usage[metric] = remaining
+                        continue
+                    raise BudgetExhausted(scope, metric)
+            for scope, key in scopes.items():
+                for metric, amount in usage.items():
+                    self._adjust_budget(conn, scope, key, metric, amount)
+            conn.execute("INSERT INTO scoped_budget_reservation VALUES (?, ?, ?)",
+                         (reservation, context.model_dump_json(), encode(usage)))
+        return BudgetReservation(id=reservation, usage=usage)
+
+    def settle_budget(self, reservation: BudgetReservation, observed: dict[BudgetMetric, int]) -> None:
+        self._budget_units(observed)
+        exhausted: tuple[BudgetScope, BudgetMetric] | None = None
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context, usage FROM scoped_budget_reservation WHERE id = ?",
+                               (reservation.id,)).fetchone()
+            if row is None:
+                return
+            context = BudgetContext.model_validate_json(row[0])
+            reserved = json.loads(row[1])
+            if observed.keys() - reserved.keys():
+                raise FactoryError("Observed usage contains unreserved budget metrics")
+            for scope, key in context.scopes().items():
+                for metric, amount in observed.items():
+                    change = amount - reserved[metric]
+                    if not change:
+                        continue
+                    self._adjust_budget(conn, scope, key, metric, change)
+                    ceiling = self._budget_limit(conn, scope, key, metric)
+                    if change > 0 and ceiling is not None and self._budget_used(conn, scope, key, metric) > ceiling:
+                        exhausted = exhausted or (scope, metric)
+            conn.execute("DELETE FROM scoped_budget_reservation WHERE id = ?", (reservation.id,))
+        if exhausted:
+            raise BudgetExhausted(*exhausted)
+
+    @staticmethod
+    def _budget_units(usage: dict[BudgetMetric, int]) -> None:
+        if any(metric not in get_args(BudgetMetric) or type(amount) is not int or not 0 <= amount < 2**63
+               for metric, amount in usage.items()):
+            raise FactoryError("Invalid budget metric or quantity")
+
+    @staticmethod
+    def _budget_limit(conn: sqlite3.Connection, scope: BudgetScope, key: str, metric: BudgetMetric) -> int | None:
+        keys = (key, "*") if scope == "request" else (key, key)
+        row = conn.execute(
+            "SELECT MIN(maximum) FROM scoped_budget_limit WHERE scope = ? AND metric = ? "
+            "AND scope_key IN (?, ?)", (scope, metric, *keys),
+        ).fetchone()
+        return row[0]
+
+    @staticmethod
+    def _budget_used(conn: sqlite3.Connection, scope: BudgetScope, key: str, metric: BudgetMetric) -> int:
+        row = conn.execute("SELECT amount FROM scoped_budget_usage WHERE scope = ? AND scope_key = ? AND metric = ?",
+                           (scope, key, metric)).fetchone()
+        return row[0] if row else 0
+
+    @staticmethod
+    def _adjust_budget(conn: sqlite3.Connection, scope: BudgetScope, key: str, metric: BudgetMetric, delta: int) -> None:
+        updated = Store._budget_used(conn, scope, key, metric) + delta
+        conn.execute("INSERT INTO scoped_budget_usage VALUES (?, ?, ?, ?) "
+                     "ON CONFLICT(scope, scope_key, metric) DO UPDATE SET amount=excluded.amount",
+                     (scope, key, metric, updated))
+
 
     def subscription_calls(self, project: str) -> dict[str, int]:
         with self.connect() as conn:
