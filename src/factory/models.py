@@ -11,7 +11,7 @@ import httpx
 from factory.config import Effort, FactoryError, ModelSpec, Settings, env_value
 from factory.execution import RecoverableFailure
 from factory.persistence import BudgetExhausted, Project, Store, clean, redact
-from factory.schemas import BudgetContext, BudgetMetric, ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
+from factory.schemas import BudgetContext, BudgetMetric, CommercialRoutingPolicy, ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
 
 
 class ProviderError(FactoryError):
@@ -328,53 +328,105 @@ class Router:
         task_id = task.get("task_id") if isinstance(task, dict) else None
         return BudgetContext(project=project.id, agent=agent, task=task_id, request=f"request-{uuid4().hex}")
 
+    def _authorize_commercial(self, project: Project, spec: ModelSpec) -> None:
+        if spec.commercial and not project.external_models:
+            raise FactoryError("Commercial inference and workspace egress require operator opt-in")
+        if (self.settings.subscriptions or project.subscription_mode) and spec.commercial and not spec.subscription:
+            raise FactoryError("The subscription profile cannot execute usage-billed API calls")
+
+    @staticmethod
+    def _route_price(
+        name: str, spec: ModelSpec, policy: CommercialRoutingPolicy,
+    ) -> tuple[int, int, bool]:
+        if not spec.commercial or spec.subscription:
+            return 0, 0, False
+        input_rate, output_rate = spec.input_microusd_per_token, spec.output_microusd_per_token
+        if input_rate is not None and output_rate is not None and (input_rate or output_rate):
+            return input_rate, output_rate, False
+        conservative = policy.cost_ceilings.get(name)
+        if conservative is None:
+            raise FactoryError("Configure nonzero commercial token rates or a conservative bound before running this model")
+        return (max(input_rate or 0, conservative.input_microusd_per_token),
+                max(output_rate or 0, conservative.output_microusd_per_token), True)
+
+    def _routing_chain(
+        self, primary: str, agent: str, policy: CommercialRoutingPolicy,
+    ) -> list[str]:
+        routing = self.settings.router.routing
+        if not routing.allow_commercial_fallback:
+            return [primary]
+        legacy = routing.fallback_models.get(agent)
+        if legacy == primary and self.settings.models.agents[agent] != primary:
+            legacy = None  # A caller deliberately selected the configured fallback as its primary.
+        ordered: list[str] = []
+        seen: set[str] = set()
+        name: str | None = primary
+        while name is not None:
+            if name in seen:
+                raise FactoryError("Commercial fallback cycle")
+            if name not in self.settings.models.models:
+                raise FactoryError("Unknown model in the fallback chain")
+            seen.add(name)
+            ordered.append(name)
+            name = policy.fallback_by_model.get(name) or (legacy if len(ordered) == 1 else None)
+        return ordered
+
     async def _budgeted_generate(
         self, project: Project, context: BudgetContext, key: str, request: ModelRequest,
         *, input_bound: int, timeout: float, retry: bool = False,
+        policy: CommercialRoutingPolicy | None = None, decision: str = "direct",
     ) -> ModelResponse:
         spec = self.settings.models.models[key]
-        price_in = spec.input_microusd_per_token or 0
-        price_out = spec.output_microusd_per_token or 0
-        tokens = input_bound + spec.managed_input_tokens + request.max_output_tokens
-        estimate: dict[BudgetMetric, int] = {"tokens": tokens}
-        if spec.commercial:
-            estimate["commercial_calls"] = 1
-            if not spec.subscription:
-                estimate["commercial_cost_microusd"] = input_bound * price_in + request.max_output_tokens * price_out
-        else:
-            estimate["local_runtime_ms"] = max(1, round(timeout * 1000))
+        policy = policy or self.store.commercial_routing(project.id)
+        estimate: dict[BudgetMetric, int] = {
+            "tokens": input_bound + spec.managed_input_tokens + request.max_output_tokens,
+        }
         if retry:
             estimate["retries"] = 1
-        scoped = self.store.reserve_budget(context, estimate, clamp_runtime=True)
-        legacy = None
         try:
-            if spec.subscription:
-                self.store.reserve_subscription(project, key)
-            elif spec.commercial:
-                legacy = self.store.reserve(project, estimate["commercial_cost_microusd"])
-        except FactoryError:
-            self.store.settle_budget(scoped, dict.fromkeys(scoped.usage, 0))
+            self._authorize_commercial(project, spec)
+            input_rate, output_rate, uncertain = self._route_price(key, spec, policy)
+            if spec.commercial:
+                estimate["commercial_calls"] = 1
+                if not spec.subscription:
+                    estimate["commercial_cost_microusd"] = input_bound * input_rate + request.max_output_tokens * output_rate
+            else:
+                estimate["local_runtime_ms"] = max(1, round(timeout * 1000))
+            scoped, charge = self.store.reserve_inference(project, context, key, estimate, subscription=spec.subscription)
+        except FactoryError as exc:
+            self.store.log(project.id, "routing_dispatch", agent=context.agent, model=key,
+                           decision="denied", reason=redact(str(exc)))
             raise
 
         started = monotonic()
         observed: dict[BudgetMetric, int] = {}
         local_ms = scoped.usage.get("local_runtime_ms")
+        response = None
         try:
             async with asyncio.timeout(local_ms / 1000 if local_ms is not None else timeout):
                 response = await self.adapters[key].generate(request)
             usage = response.usage
             if usage.input_tokens is not None and usage.output_tokens is not None:
                 observed["tokens"] = usage.input_tokens + usage.output_tokens
-                if legacy is not None:
-                    cost = usage.input_tokens * price_in + usage.output_tokens * price_out
-                    usage.estimated_cost_microusd = cost
-                    self.store.settle(project, legacy, cost)
+                if charge is not None:
+                    cost = usage.input_tokens * input_rate + usage.output_tokens * output_rate
                     observed["commercial_cost_microusd"] = cost
+                    if not uncertain:
+                        usage.estimated_cost_microusd = cost
+            if charge is not None:
+                response.effective_controls["cost_uncertain"] = uncertain or "commercial_cost_microusd" not in observed
             return response
         finally:
             if local_ms is not None:
                 observed["local_runtime_ms"] = round((monotonic() - started) * 1000)
-            self.store.settle_budget(scoped, observed)
+            self.store.log(
+                project.id, "routing_dispatch", agent=context.agent, model=key, decision=decision,
+                requested_settings={"effort": request.effort, "max_output_tokens": request.max_output_tokens},
+                effective_settings=response.effective_controls if response is not None else {},
+                reserved_cost_microusd=scoped.usage.get("commercial_cost_microusd"),
+                cost_uncertain=charge is not None and (uncertain or "commercial_cost_microusd" not in observed),
+            )
+            self.store.settle_inference(project, scoped, observed, charge=charge)
 
     async def decide_route(
         self, project: Project, agent: str, payload: dict[str, Any], *,
@@ -471,13 +523,14 @@ class Router:
         *,
         model_override: str | None = None,
         dispatch_effort: str | None = None,
+        policy: CommercialRoutingPolicy | None = None,
+        denials: dict[str, str] | None = None,
+        use_fallback: bool = True,
     ) -> list[dict[str, Any]]:
         config = self.settings.router
         primary = model_override or self.settings.models.agents[agent]
-        fallback = (
-            config.routing.fallback_models.get(agent) if config.routing.allow_commercial_fallback else None
-        )
-        names = list(dict.fromkeys(name for name in (primary, fallback) if name is not None))
+        policy = policy or self.store.commercial_routing(project.id)
+        names = self._routing_chain(primary, agent, policy) if use_fallback else [primary]
         history = self.store.records(project.id)
         remaining = project.budget_microusd - self.store.spent(project.id)
         used_calls = sum(self.store.subscription_calls(project.id).values())
@@ -507,9 +560,11 @@ class Router:
                     raise FactoryError("Unknown route configuration") from exc
                 try:
                     output, context, cost = self._route_capacity(
-                        project, name, spec, limits, input_bound, remaining, used_calls
+                        project, name, spec, limits, input_bound, remaining, used_calls, policy
                     )
-                except FactoryError:
+                except FactoryError as exc:
+                    if denials is not None:
+                        denials[name] = redact(str(exc))
                     if name == primary and dispatch_effort is not None:
                         raise
                     continue
@@ -523,16 +578,13 @@ class Router:
 
     def _route_capacity(
         self, project: Project, name: str, spec: ModelSpec, limits: Effort,
-        input_bound: int, remaining: int, used_calls: int,
+        input_bound: int, remaining: int, used_calls: int, policy: CommercialRoutingPolicy,
     ) -> tuple[int, int, int]:
         if name not in self.adapters:
             raise FactoryError("Unknown model assignment")
-        if self.settings.subscriptions and spec.commercial and not spec.subscription:
-            raise FactoryError("The subscription profile cannot execute usage-billed API calls")
+        self._authorize_commercial(project, spec)
         if not spec.structured:
             raise FactoryError("The assigned model does not support structured output")
-        if spec.commercial and not project.external_models:
-            raise FactoryError("Commercial inference and workspace egress require operator opt-in")
         context = capacity(spec)
         output = min(limits.max_output_tokens, context - input_bound - spec.managed_input_tokens)
         if input_bound > limits.max_input_tokens or output <= 0:
@@ -541,9 +593,7 @@ class Router:
             raise FactoryError("Subscription call allowance exhausted")
         cost = 0
         if spec.commercial and not spec.subscription:
-            price_in, price_out = spec.input_microusd_per_token, spec.output_microusd_per_token
-            if price_in is None or price_out is None or not (price_in or price_out):
-                raise FactoryError("Configure nonzero commercial token rates before running this model")
+            price_in, price_out, _ = self._route_price(name, spec, policy)
             cost = input_bound * price_in + output * price_out
             if cost > remaining:
                 raise FactoryError("Commercial model budget exhausted")
@@ -603,8 +653,14 @@ class Router:
             + 192
         )
         budget = self._budget_context(project, agent, payload)
-        decision = await self.decide_route(project, agent, payload, model_override=model_override,
-                                           input_bound=input_bound, budget=budget)
+        try:
+            decision = await self.decide_route(project, agent, payload, model_override=model_override,
+                                               input_bound=input_bound, budget=budget)
+        except FactoryError as exc:
+            self.store.log(project.id, "routing_dispatch", agent=agent,
+                           model=model_override or self.settings.models.agents[agent],
+                           decision="denied", reason=redact(str(exc)))
+            raise
         assert decision.model is not None and decision.effort is not None
         effort = recovery.effort if recovery else decision.effort
         limits = config.effort_profiles[effort]
@@ -612,12 +668,24 @@ class Router:
             decision = decision.model_copy(update={"effort": effort, "max_input_tokens": limits.max_input_tokens,
                                                    "max_output_tokens": limits.max_output_tokens})
         if input_bound > limits.max_input_tokens:
-            raise FactoryError(f"{agent} context exceeds its configured input profile ({input_bound})")
-        options = self.compare_routes(
-            project, agent, input_bound, model_override=decision.model, dispatch_effort=effort
-        )
-        if recovery:
-            options = options[:1]
+            reason = f"{agent} context exceeds its configured input profile ({input_bound})"
+            self.store.log(project.id, "routing_dispatch", agent=agent, model=decision.model,
+                           decision="denied", reason=reason)
+            raise FactoryError(reason)
+        policy = self.store.commercial_routing(project.id)
+        denials: dict[str, str] = {}
+        try:
+            options = self.compare_routes(
+                project, agent, input_bound, model_override=decision.model, dispatch_effort=effort,
+                policy=policy, denials=denials, use_fallback=recovery is None,
+            )
+        except FactoryError as exc:
+            denials.setdefault(decision.model, redact(str(exc)))
+            raise
+        finally:
+            for model, reason in denials.items():
+                self.store.log(project.id, "routing_dispatch", agent=agent, model=model,
+                               decision="denied", reason=reason)
         self.store.log(
             project.id, "routing_decision", agent=agent, eligible_options=options, **decision.model_dump()
         )
@@ -642,7 +710,8 @@ class Router:
                             ModelRequest(instructions=safe_instructions, prompt=safe_payload,
                                          schema_=clean_schema, effort=effort, max_output_tokens=output_limit),
                             input_bound=input_bound, timeout=min(spec.timeout_seconds, agent_spec.timeout_seconds),
-                            retry=dispatches > 1,
+                            retry=dispatches > 1, policy=policy,
+                            decision="direct" if key == decision.model else "fallback",
                         )
                     except TimeoutError:
                         error = ProviderError("Model generation timed out", retryable=True)

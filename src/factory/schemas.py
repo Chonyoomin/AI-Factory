@@ -364,6 +364,29 @@ class WorkingMemory(Contract):
     evaluation_index: int
 
 
+class CommercialTokenCeiling(Contract):
+    input_microusd_per_token: int = Field(ge=0)
+    output_microusd_per_token: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def configured(self) -> "CommercialTokenCeiling":
+        if not (self.input_microusd_per_token or self.output_microusd_per_token):
+            raise ValueError("A conservative commercial price needs at least one positive rate")
+        return self
+
+
+class CommercialRoutingPolicy(Contract):
+    fallback_by_model: dict[Identifier, Identifier] = Field(default_factory=dict)
+    cost_ceilings: dict[Identifier, CommercialTokenCeiling] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def acyclic(self) -> "CommercialRoutingPolicy":
+        nodes = set(self.fallback_by_model) | set(self.fallback_by_model.values())
+        graph = {node: [self.fallback_by_model[node]] if node in self.fallback_by_model else [] for node in nodes}
+        dependency_order(graph, len(graph))
+        return self
+
+
 class ModelRequest(Contract):
     instructions: Text
     prompt: Text

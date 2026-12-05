@@ -15,7 +15,7 @@ from pydantic import Field
 
 from factory.config import FactoryError
 from factory.schemas import (
-    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, Contract, ExecutionRecord, Identifier, Plan, WorkingMemory,
+    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ExecutionRecord, Identifier, Plan, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -131,6 +131,9 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS scoped_budget_reservation (
                     id TEXT PRIMARY KEY, context TEXT NOT NULL, usage TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS commercial_routing (
+                    project TEXT PRIMARY KEY, policy TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS control (
                     project TEXT PRIMARY KEY, action TEXT NOT NULL
@@ -473,59 +476,124 @@ class Store:
         with self.connect() as conn:
             return self._budget_used(conn, scope, key, metric)
 
+    def set_commercial_routing(self, project_id: str, policy: CommercialRoutingPolicy) -> None:
+        """Persist operator-supplied route edges and price ceilings outside agent artifacts."""
+        value = CommercialRoutingPolicy.model_validate_json(policy.model_dump_json())
+        with self.lock(project_id), self.connect() as conn:
+            self._project_row(conn, project_id)
+            conn.execute("INSERT INTO commercial_routing VALUES (?, ?) "
+                         "ON CONFLICT(project) DO UPDATE SET policy=excluded.policy",
+                         (project_id, value.model_dump_json()))
+
+    def commercial_routing(self, project_id: str) -> CommercialRoutingPolicy:
+        with self.connect() as conn:
+            row = conn.execute("SELECT policy FROM commercial_routing WHERE project = ?", (project_id,)).fetchone()
+        return CommercialRoutingPolicy.model_validate_json(row[0]) if row else CommercialRoutingPolicy()
+
+    def reserve_inference(
+        self, project: Project, context: BudgetContext, model: str, increments: dict[BudgetMetric, int],
+        *, subscription: bool = False,
+    ) -> tuple[BudgetReservation, int | None]:
+        if context.project != project.id:
+            raise FactoryError("The inference budget belongs to a different project")
+        self._budget_units(increments)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            scoped = self._reserve_budget(conn, context, increments, clamp_runtime=True)
+            reservation = None
+            if subscription:
+                self._reserve_subscription(conn, project, model)
+            elif "commercial_cost_microusd" in increments:
+                reservation = self._reserve_charge(conn, project, increments["commercial_cost_microusd"])
+            return scoped, reservation
+
+    def settle_inference(
+        self, project: Project, scoped: BudgetReservation, observed: dict[BudgetMetric, int],
+        *, charge: int | None,
+    ) -> None:
+        self._budget_units(observed)
+        over_budget = False
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT context FROM scoped_budget_reservation WHERE id = ?", (scoped.id,)).fetchone()
+            if row is None:
+                return
+            if BudgetContext.model_validate_json(row[0]).project != project.id:
+                raise FactoryError("The inference reservation belongs to a different project")
+            exhausted = self._settle_budget(conn, scoped, observed)
+            if charge is not None and "commercial_cost_microusd" in observed:
+                self._settle_charge(conn, project, charge, observed["commercial_cost_microusd"])
+                over_budget = self._spent(conn, project.id) > project.budget_microusd
+        if exhausted:
+            raise BudgetExhausted(*exhausted)
+        if over_budget:
+            raise FactoryError("Reported provider usage exceeded the reserved budget")
+
     def reserve_budget(
         self, context: BudgetContext, increments: dict[BudgetMetric, int], *, clamp_runtime: bool = False,
     ) -> BudgetReservation:
         self._budget_units(increments)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._reserve_budget(conn, context, increments, clamp_runtime=clamp_runtime)
+
+    def _reserve_budget(
+        self, conn: sqlite3.Connection, context: BudgetContext, increments: dict[BudgetMetric, int],
+        *, clamp_runtime: bool,
+    ) -> BudgetReservation:
         usage = {metric: amount for metric, amount in increments.items() if amount}
         reservation = uuid4().hex
         scopes = context.scopes()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for scope, key in scopes.items():
-                for metric, amount in usage.items():
-                    ceiling = self._budget_limit(conn, scope, key, metric)
-                    if ceiling is None:
-                        continue
-                    remaining = ceiling - self._budget_used(conn, scope, key, metric)
-                    if amount <= remaining:
-                        continue
-                    if clamp_runtime and metric == "local_runtime_ms" and remaining > 0:
-                        usage[metric] = remaining
-                        continue
-                    raise BudgetExhausted(scope, metric)
-            for scope, key in scopes.items():
-                for metric, amount in usage.items():
-                    self._adjust_budget(conn, scope, key, metric, amount)
-            conn.execute("INSERT INTO scoped_budget_reservation VALUES (?, ?, ?)",
-                         (reservation, context.model_dump_json(), encode(usage)))
+        for scope, key in scopes.items():
+            for metric, amount in usage.items():
+                ceiling = self._budget_limit(conn, scope, key, metric)
+                if ceiling is None:
+                    continue
+                remaining = ceiling - self._budget_used(conn, scope, key, metric)
+                if amount <= remaining:
+                    continue
+                if clamp_runtime and metric == "local_runtime_ms" and remaining > 0:
+                    usage[metric] = remaining
+                    continue
+                raise BudgetExhausted(scope, metric)
+        for scope, key in scopes.items():
+            for metric, amount in usage.items():
+                self._adjust_budget(conn, scope, key, metric, amount)
+        conn.execute("INSERT INTO scoped_budget_reservation VALUES (?, ?, ?)",
+                     (reservation, context.model_dump_json(), encode(usage)))
         return BudgetReservation(id=reservation, usage=usage)
 
     def settle_budget(self, reservation: BudgetReservation, observed: dict[BudgetMetric, int]) -> None:
         self._budget_units(observed)
-        exhausted: tuple[BudgetScope, BudgetMetric] | None = None
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT context, usage FROM scoped_budget_reservation WHERE id = ?",
-                               (reservation.id,)).fetchone()
-            if row is None:
-                return
-            context = BudgetContext.model_validate_json(row[0])
-            reserved = json.loads(row[1])
-            if observed.keys() - reserved.keys():
-                raise FactoryError("Observed usage contains unreserved budget metrics")
-            for scope, key in context.scopes().items():
-                for metric, amount in observed.items():
-                    change = amount - reserved[metric]
-                    if not change:
-                        continue
-                    self._adjust_budget(conn, scope, key, metric, change)
-                    ceiling = self._budget_limit(conn, scope, key, metric)
-                    if change > 0 and ceiling is not None and self._budget_used(conn, scope, key, metric) > ceiling:
-                        exhausted = exhausted or (scope, metric)
-            conn.execute("DELETE FROM scoped_budget_reservation WHERE id = ?", (reservation.id,))
+            exhausted = self._settle_budget(conn, reservation, observed)
         if exhausted:
             raise BudgetExhausted(*exhausted)
+
+    def _settle_budget(
+        self, conn: sqlite3.Connection, reservation: BudgetReservation, observed: dict[BudgetMetric, int],
+    ) -> tuple[BudgetScope, BudgetMetric] | None:
+        exhausted: tuple[BudgetScope, BudgetMetric] | None = None
+        row = conn.execute("SELECT context, usage FROM scoped_budget_reservation WHERE id = ?",
+                           (reservation.id,)).fetchone()
+        if row is None:
+            return None
+        context = BudgetContext.model_validate_json(row[0])
+        reserved = json.loads(row[1])
+        if observed.keys() - reserved.keys():
+            raise FactoryError("Observed usage contains unreserved budget metrics")
+        for scope, key in context.scopes().items():
+            for metric, amount in observed.items():
+                change = amount - reserved[metric]
+                if not change:
+                    continue
+                self._adjust_budget(conn, scope, key, metric, change)
+                ceiling = self._budget_limit(conn, scope, key, metric)
+                if change > 0 and ceiling is not None and self._budget_used(conn, scope, key, metric) > ceiling:
+                    exhausted = exhausted or (scope, metric)
+        conn.execute("DELETE FROM scoped_budget_reservation WHERE id = ?", (reservation.id,))
+        return exhausted
 
     @staticmethod
     def _budget_units(usage: dict[BudgetMetric, int]) -> None:
@@ -568,14 +636,17 @@ class Store:
     def reserve_subscription(self, project: Project, model: str) -> None:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            count = conn.execute(
-                "SELECT COUNT(*) FROM subscription_calls WHERE project = ?", (project.id,)
-            ).fetchone()[0]
-            if count >= project.subscription_call_limit:
-                raise FactoryError("Subscription call allowance exhausted")
-            conn.execute(
-                "INSERT INTO subscription_calls(project,model) VALUES (?,?)", (project.id, model)
-            )
+            self._reserve_subscription(conn, project, model)
+
+    def _reserve_subscription(self, conn: sqlite3.Connection, project: Project, model: str) -> None:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM subscription_calls WHERE project = ?", (project.id,)
+        ).fetchone()[0]
+        if count >= project.subscription_call_limit:
+            raise FactoryError("Subscription call allowance exhausted")
+        conn.execute(
+            "INSERT INTO subscription_calls(project,model) VALUES (?,?)", (project.id, model)
+        )
 
     def _spent(self, conn: sqlite3.Connection, project: str) -> int:
         return int(
@@ -587,15 +658,22 @@ class Store:
     def reserve(self, project: Project, amount: int) -> int:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if self._spent(conn, project.id) + amount > project.budget_microusd:
-                raise FactoryError("Commercial model budget exhausted")
-            cursor = conn.execute(
-                "INSERT INTO spend(project,amount) VALUES (?,?)", (project.id, amount)
-            )
-            return int(cursor.lastrowid or 0)
+            return self._reserve_charge(conn, project, amount)
+
+    def _reserve_charge(self, conn: sqlite3.Connection, project: Project, amount: int) -> int:
+        if self._spent(conn, project.id) + amount > project.budget_microusd:
+            raise FactoryError("Commercial model budget exhausted")
+        cursor = conn.execute(
+            "INSERT INTO spend(project,amount) VALUES (?,?)", (project.id, amount)
+        )
+        return int(cursor.lastrowid or 0)
 
     def settle(self, project: Project, reservation: int, actual: int) -> None:
         with self.connect() as conn:
-            conn.execute("UPDATE spend SET amount = ? WHERE seq = ?", (actual, reservation))
+            self._settle_charge(conn, project, reservation, actual)
         if self.spent(project.id) > project.budget_microusd:
             raise FactoryError("Reported provider usage exceeded the reserved budget")
+
+    @staticmethod
+    def _settle_charge(conn: sqlite3.Connection, project: Project, reservation: int, actual: int) -> None:
+        conn.execute("UPDATE spend SET amount = ? WHERE seq = ? AND project = ?", (actual, reservation, project.id))
