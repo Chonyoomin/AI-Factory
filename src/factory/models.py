@@ -8,8 +8,9 @@ from urllib.parse import urlsplit
 import httpx
 
 from factory.config import Effort, FactoryError, ModelSpec, Settings, env_value
+from factory.execution import RecoverableFailure
 from factory.persistence import Project, Store, clean, redact
-from factory.schemas import ModelRequest, ModelResponse, RouteAssessment, RouteDecision, Usage
+from factory.schemas import ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
 
 
 class ProviderError(FactoryError):
@@ -184,6 +185,8 @@ class HTTPAdapter:
                 )
                 choice = data["choices"][0]
                 usage = data.get("usage") or {}
+                if choice.get("finish_reason") == "length":
+                    raise RecoverableFailure("truncated_output", "Local structured response reached its token cap")
                 if choice.get("finish_reason") not in {None, "stop"}:
                     raise ProviderError("Local structured response did not finish")
                 return ModelResponse(
@@ -222,6 +225,8 @@ class HTTPAdapter:
                     body["thinking"] = {"type": "adaptive"}
                 controls["reasoning"] = output.get("effort", "unsupported")
                 data = await self.request("POST", "/messages", body)
+                if data.get("stop_reason") == "max_tokens":
+                    raise RecoverableFailure("truncated_output", "Claude structured response reached its token cap")
                 if data.get("stop_reason") != "end_turn":
                     raise ProviderError("Claude structured response did not finish")
                 usage = data.get("usage") or {}
@@ -494,8 +499,35 @@ class Router:
         schema: dict[str, Any],
         *,
         model_override: str | None = None,
+        recovery: RecoveryRoute | None = None,
     ) -> ModelResponse:
         config = self.settings.router
+        if recovery:
+            model_override = recovery.model
+            provider = self.settings.models.models.get(recovery.model)
+            if recovery.step in {"local_qwen", "higher_local_effort"}:
+                permitted = recovery.model == "qwen-local" and provider and not provider.commercial
+            elif recovery.step == "codex_diagnosis":
+                permitted = provider and provider.provider == ("codex_cli" if project.subscription_mode else "codex_adapter")
+            elif recovery.step == "claude_intervention":
+                permitted = provider and provider.provider == ("claude_cli" if project.subscription_mode else "anthropic")
+            else:
+                permitted = False
+            if not permitted or recovery.evidence.kind in {"infrastructure_failure", "missing_capability", "unresolved_requirement"}:
+                raise FactoryError("The model dispatch does not match the recovery policy")
+            adaptive = config.adaptive_effort.get(agent)
+            order = ("minimal", "low", "medium", "high", "maximum")
+            if (adaptive and adaptive.enabled
+                    and not order.index(adaptive.minimum) <= order.index(recovery.effort) <= order.index(adaptive.maximum)):
+                raise FactoryError("Recovery effort is outside the agent's authorized range")
+            if recovery.effort != config.agents[agent]:
+                if (recovery.step != "higher_local_effort" or recovery.evidence.kind != "insufficient_reasoning"
+                        or not recovery.evidence.reasoning_justification or not adaptive or not adaptive.enabled
+                        or order.index(recovery.effort) <= order.index(config.agents[agent])):
+                    raise FactoryError("Recovery effort is not permitted by the agent's policy")
+            if not project.external_models and recovery.step in {"codex_diagnosis", "claude_intervention"}:
+                raise FactoryError("Supervisory routing requires project authorization")
+            payload = {**payload, "routing_context": {}, "evidence": {**payload.get("evidence", {}), "routing_context": {}}}
         safe_instructions = redact(instructions)
         safe_payload = json.dumps(clean(payload), ensure_ascii=False, separators=(",", ":"))
         clean_schema = provider_schema(schema)
@@ -512,13 +544,18 @@ class Router:
         )
         decision = await self.decide_route(project, agent, payload, model_override=model_override, input_bound=input_bound)
         assert decision.model is not None and decision.effort is not None
-        effort = decision.effort
+        effort = recovery.effort if recovery else decision.effort
         limits = config.effort_profiles[effort]
+        if recovery:
+            decision = decision.model_copy(update={"effort": effort, "max_input_tokens": limits.max_input_tokens,
+                                                   "max_output_tokens": limits.max_output_tokens})
         if input_bound > limits.max_input_tokens:
             raise FactoryError(f"{agent} context exceeds its configured input profile ({input_bound})")
         options = self.compare_routes(
             project, agent, input_bound, model_override=decision.model, dispatch_effort=effort
         )
+        if recovery:
+            options = options[:1]
         self.store.log(
             project.id, "routing_decision", agent=agent, eligible_options=options, **decision.model_dump()
         )
@@ -529,8 +566,12 @@ class Router:
             spec = self.settings.models.models[key]
             output_limit = option["output_tokens"]
             price_in, price_out = spec.input_microusd_per_token, spec.output_microusd_per_token
-            for attempt in range(option["max_retries"] + 1):
+            for attempt in range(1 if recovery else option["max_retries"] + 1):
                 async with self.slots[key]:
+                    if recovery:
+                        self.store.apply_control(project)
+                        if project.status != "ready":
+                            raise RecoverableFailure("tool_failure", "Recovery dispatch was stopped by operator control")
                     reservation = None
                     if spec.subscription:
                         self.store.reserve_subscription(project, key)

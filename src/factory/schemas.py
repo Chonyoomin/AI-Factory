@@ -188,8 +188,46 @@ class Finding(Contract):
     blocking: bool
 
 
+FailureKind = Literal[
+    "insufficient_reasoning", "missing_context", "truncated_output", "invalid_schema",
+    "implementation_defect", "tool_failure", "infrastructure_failure", "missing_capability",
+    "unresolved_requirement",
+]
+RecoveryStep = Literal[
+    "deterministic", "local_qwen", "higher_local_effort", "codex_diagnosis", "claude_intervention", "human",
+]
+
+
+class FailureObservation(Contract):
+    kind: FailureKind
+    detail: Text
+    missing_context: list[str] = Field(default_factory=list, max_length=12)
+    reasoning_justification: Text | None = None
+
+
+class FailureEvidence(FailureObservation):
+    action: Text
+
+
+class RecoveryRoute(Contract):
+    step: RecoveryStep
+    model: Identifier
+    effort: Literal["minimal", "low", "medium", "high", "maximum"]
+    evidence: FailureEvidence
+
+
+class RecoveryState(Contract):
+    revision: str
+    origin: str
+    evidence: FailureEvidence
+    limit: int = Field(ge=0, le=6)
+    position: int = Field(default=0, ge=0, le=6)
+    in_flight: RecoveryStep | None = None
+
+
 class Review(Contract):
     approved: bool
+    recovery: FailureObservation | None = None
     findings: list[Finding]
     summary: Text
 

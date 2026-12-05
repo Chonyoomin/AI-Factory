@@ -10,8 +10,8 @@ from langgraph.graph import END, START, StateGraph
 from factory.agents import OUTPUTS, Agent
 from factory.config import FactoryError, Settings
 from factory.documents import declared_requirement_ids, load_sections
-from factory.execution import DockerRunner
-from factory.models import Router
+from factory.execution import DockerRunner, RecoverableFailure
+from factory.models import ProviderError, Router
 from factory.persistence import Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
     AgentContext,
@@ -20,6 +20,7 @@ from factory.schemas import (
     Approval,
     Constraint,
     Evaluation,
+    FailureEvidence,
     FileChange,
     Ingestion,
     IngestionRecord,
@@ -33,6 +34,9 @@ from factory.schemas import (
     PRDValidation,
     ReleaseApproval,
     ReleaseCandidate,
+    RecoveryRoute,
+    RecoveryState,
+    RecoveryStep,
     Requirement,
     Review,
     SourceSection,
@@ -53,7 +57,12 @@ EVALUATORS = (
     "final_evaluator",
 )
 TEST_STAGES = {"testing": "tester", "coding": "coder", "debugging": "debugger"}
+RECOVERABLE_STAGES = {*TEST_STAGES, "red", "validation"}
+RECOVERY_STEPS: tuple[RecoveryStep, ...] = (
+    "deterministic", "local_qwen", "higher_local_effort", "codex_diagnosis", "claude_intervention", "human",
+)
 STAGES = (
+    "recovery",
     "intent",
     "prd",
     "ingestion",
@@ -259,6 +268,10 @@ class Workflow:
                         await compiled.ainvoke({"stage": project.stage})
                     except (FactoryError, OSError) as exc:
                         project = self.store.get(project_id)
+                        if isinstance(exc, RecoverableFailure) and project.candidate and project.stage in RECOVERABLE_STAGES:
+                            task = self._task_plan(project)[project.task_index]
+                            if self._begin_recovery(project, task, exc):
+                                continue
                         project.status = "blocked"
                         project.stop_reason = (
                             redact(str(exc))
@@ -404,7 +417,7 @@ class Workflow:
                     raise FactoryError("Cancelled checkpoint cannot resume in a changed workspace")
             else:
                 self._assert_snapshot(project, ws)
-            if project.stage in {*TEST_STAGES, "red", "validation", "review", "evaluation", "checkpoint", "checkpoint_architecture"}:
+            if project.stage in {*TEST_STAGES, "red", "validation", "review", "evaluation", "checkpoint", "checkpoint_architecture", "recovery"}:
                 self._task_plan(project)
             if project.gate and not project.pending_fingerprint:
                 raise FactoryError("Cancelled work cannot resume with an incomplete approval gate")
@@ -483,6 +496,7 @@ class Workflow:
         task: AgentTask | None = None,
         *,
         detached: bool = False,
+        recovery: RecoveryRoute | None = None,
     ) -> AgentResult | None:
         spec = self.settings.agents.agents[role]
         if spec.output not in OUTPUTS:
@@ -506,6 +520,7 @@ class Workflow:
             self.runner,
             role,
             allow_commands=not detached and task is not None,
+            recovery=recovery,
         )
         result = await agent.execute(
             task,
@@ -579,7 +594,9 @@ class Workflow:
         stage = project.stage
         if stage not in {*TEST_STAGES, "checkpoint"}:
             self._assert_snapshot(project, ws)
-        if stage == "intent":
+        if stage == "recovery":
+            await self._recover(project, ws)
+        elif stage == "intent":
             await self._intent(project, ws)
         elif stage == "prd":
             await self._prd(project, ws)
@@ -1751,6 +1768,163 @@ class Workflow:
         else:
             self._repair_validation(project, task)
 
+    def _begin_recovery(self, project: Project, task: AgentTask, failure: RecoverableFailure) -> bool:
+        if not project.candidate or project.gate or project.status != "ready" or project.stage not in RECOVERABLE_STAGES:
+            return False
+        origin = project.stage
+        key = f"{task.task_id}-recovery.json"
+        revision = self._revision(project)
+        prior = self._get(project, key, None)
+        if prior and prior["revision"] == revision and prior["origin"] == origin:
+            state = RecoveryState.model_validate(prior)
+        else:
+            role = TEST_STAGES.get(origin, task.agent_id)
+            rounds = min(task.retry_limit, self.settings.router.routing.max_retries,
+                         self.settings.agents.agents[role].retries)
+            state = RecoveryState(revision=revision, origin=origin, evidence=failure.evidence,
+                                  limit=6 if rounds else 0)
+        self._move(project, "recovery", {key: state.model_dump()})
+        self.store.log(project.id, "failure_classified", task=task.task_id, failure=state.evidence.model_dump())
+        return True
+
+    async def _recover(self, project: Project, ws: Workspace) -> None:
+        task = self._task_plan(project)[project.task_index]
+        key = f"{task.task_id}-recovery.json"
+        state = RecoveryState.model_validate(self.store.artifact(project.id, key))
+        if state.origin not in RECOVERABLE_STAGES or state.revision != self._revision(project) or project.gate:
+            raise FactoryError("Recovery does not match the authorized task revision")
+        self.store.apply_control(project)
+        if project.status != "ready":
+            return
+        if state.in_flight:
+            interrupted = state.in_flight
+            state.in_flight = None
+            self.store.checkpoint(project, "recovery_interrupted", {"task": task.task_id, "step": interrupted},
+                                  {key: state.model_dump()})
+        if state.position >= len(RECOVERY_STEPS):
+            raise FactoryError("Bounded recovery is awaiting operator intervention")
+        step = RECOVERY_STEPS[state.position] if state.position < state.limit else "human"
+        state.position = len(RECOVERY_STEPS) if step == "human" else state.position + 1
+        details = {"task": task.task_id, "step": step, "position": state.position, "revision": state.revision}
+        if step not in {"deterministic", "human"} and (
+            state.origin not in TEST_STAGES or self._recovery_route(project, task, state.evidence, step, origin=state.origin) is None
+        ):
+            self.store.checkpoint(project, "recovery_skipped", details, {key: state.model_dump()})
+            return
+        state.in_flight = step
+        self.store.checkpoint(project, "recovery_started", details, {key: state.model_dump()})
+        if step == "human":
+            project.status = "blocked"
+            project.stop_reason = "Bounded recovery is awaiting operator intervention"
+            state.in_flight = None
+            self.store.checkpoint(project, "recovery_escalated", details, {key: state.model_dump()})
+            return
+        try:
+            recovered = await self._attempt_recovery(project, task, ws, state, step)
+        except (RecoverableFailure, ProviderError) as exc:
+            recovered = False
+            details["reason"] = redact(str(exc))
+        self.store.apply_control(project)
+        state.in_flight = None
+        if project.status != "ready" or not recovered:
+            self.store.checkpoint(project, "recovery_unresolved", details, {key: state.model_dump()})
+            return
+        artifacts: dict[str, Any] = {key: state.model_dump()}
+        if isinstance(recovered, list):
+            journal = f"_journal-{task.task_id}-{state.origin}-{project.repairs}"
+            if state.origin == "testing" and project.test_replay:
+                journal += f"-replay-{project.test_replay}"
+            if journal in self.store.artifact_names(project.id):
+                raise FactoryError("A recovery proposal cannot replace an authorized edit journal")
+            artifacts[journal] = [change.model_dump() for change in recovered]
+        self._move(project, state.origin, artifacts)
+        self.store.log(project.id, "recovery_succeeded", **details)
+
+    def _recovery_route(
+        self, project: Project, task: AgentTask, evidence: FailureEvidence, step: RecoveryStep,
+        *, origin: str = "coding",
+    ) -> RecoveryRoute | None:
+        if step in {"deterministic", "human"} or evidence.kind in {
+            "infrastructure_failure", "missing_capability", "unresolved_requirement"
+        }:
+            return None
+        role = TEST_STAGES[origin]
+        config = self.settings.router
+        effort = config.agents[role]
+        adaptive = config.adaptive_effort.get(role)
+        order = ("minimal", "low", "medium", "high", "maximum")
+        if (step != "higher_local_effort" and adaptive and adaptive.enabled
+                and not order.index(adaptive.minimum) <= order.index(effort) <= order.index(adaptive.maximum)):
+            return None
+        if step in {"local_qwen", "higher_local_effort"}:
+            model = "qwen-local"
+            if step == "higher_local_effort":
+                if (evidence.kind != "insufficient_reasoning" or not evidence.reasoning_justification
+                        or not adaptive or not adaptive.enabled):
+                    return None
+                minimum = max(order.index(effort) + 1, order.index(adaptive.minimum))
+                effort = next((name for name in order[minimum:order.index(adaptive.maximum) + 1]
+                               if name in config.effort_profiles), None)
+                if effort is None:
+                    return None
+        else:
+            if not project.external_models:
+                return None
+            providers = (("codex_cli", "claude_cli") if project.subscription_mode
+                         else ("codex_adapter", "anthropic"))
+            provider = providers[0 if step == "codex_diagnosis" else 1]
+            model = next((name for name, spec in self.settings.models.models.items()
+                          if spec.provider == provider and spec.structured and name in self.router.adapters), None)
+            if model is None:
+                return None
+        spec = self.settings.models.models.get(model)
+        if not spec or not spec.structured or model not in self.router.adapters:
+            return None
+        if step in {"local_qwen", "higher_local_effort"} and spec.commercial:
+            return None
+        if spec.subscription and sum(self.store.subscription_calls(project.id).values()) >= project.subscription_call_limit:
+            return None
+        return RecoveryRoute(step=step, model=model, effort=effort, evidence=evidence)
+
+    def _recovery_context(
+        self, ws: Workspace, task: AgentTask, evidence: FailureEvidence, budget: int,
+    ) -> dict[str, str]:
+        if evidence.kind != "missing_context" or budget <= 0:
+            return {}
+        files: dict[str, str] = {}
+        for path in dict.fromkeys(evidence.missing_context):
+            if not matches(path, task.allowed_paths):
+                continue
+            try:
+                text = redact(ws.read(path).decode("utf-8"))
+            except (FactoryError, OSError, UnicodeError):
+                continue
+            if len(encode({**files, path: text}).encode("utf-8")) <= budget:
+                files[path] = text
+        return files
+
+    async def _attempt_recovery(
+        self, project: Project, task: AgentTask, ws: Workspace, state: RecoveryState, step: RecoveryStep,
+    ) -> bool | list[FileChange]:
+        if step == "deterministic":
+            if state.evidence.kind == "infrastructure_failure" and state.origin in {"testing", "red", "validation"}:
+                self.runner.check(ws)
+                return True
+            return False
+        route = self._recovery_route(project, task, state.evidence, step, origin=state.origin)
+        if route is None:
+            return False
+        role = TEST_STAGES[state.origin]
+        evidence = self._evidence(project, task, ws)
+        limits = self.settings.router.effort_profiles[route.effort]
+        evidence["identified_context"] = self._recovery_context(ws, task, state.evidence, limits.max_input_tokens)
+        objective = f"{task.objective} Address the recorded {route.evidence.kind} using {route.evidence.action}."
+        result = await self._invoke(project, ws, role, objective, evidence, task, recovery=route)
+        if result is None or not result.changes:
+            return False
+        self._check_changes(project, task, ws, role, result.changes)
+        return result.changes
+
     def _repair_validation(self, project: Project, task: AgentTask, *, cause: str = "validation") -> None:
         limit = min(task.retry_limit, self.settings.router.routing.max_retries)
         evidence = {
@@ -1825,8 +1999,15 @@ class Workflow:
         ):
             self._repair_validation(project, task)
             return
-        if blocked(Review.model_validate(result.payload)):
+        review = Review.model_validate(result.payload)
+        if blocked(review):
             self._repair_validation(project, task, cause="review")
+            if review.recovery:
+                observation = review.recovery
+                self._begin_recovery(project, task, RecoverableFailure(
+                    observation.kind, observation.detail, missing_context=observation.missing_context,
+                    reasoning_justification=observation.reasoning_justification,
+                ))
             return
         self._move(project, "evaluation")
 

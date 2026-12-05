@@ -7,7 +7,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ValidationError
 
 from factory.config import FactoryError, Settings
-from factory.execution import DockerRunner
+from factory.execution import DockerRunner, RecoverableFailure
 from factory.models import Router, provider_schema
 from factory.persistence import Project, Store, clean, encode
 from factory.schemas import (
@@ -21,6 +21,7 @@ from factory.schemas import (
     Intent,
     Plan,
     PRDValidation,
+    RecoveryRoute,
     Review,
     ToolCall,
 )
@@ -270,6 +271,7 @@ class Agent:
         allow_commands: bool,
         *,
         proposal_only: bool = False,
+        recovery: RecoveryRoute | None = None,
     ):
         self.settings = settings
         self.store = store
@@ -280,6 +282,7 @@ class Agent:
         self.id = agent
         self.allow_commands = allow_commands
         self.proposal_only = proposal_only
+        self.recovery = recovery
         self.skills = Skills(settings)
 
     async def execute(self, task: AgentTask | None, context: AgentContext) -> AgentResult:
@@ -348,7 +351,7 @@ class Agent:
         router = self.settings.router
         adaptive = router.adaptive_effort.get(self.id)
         ceiling = adaptive.maximum if adaptive and adaptive.enabled else router.agents[self.id]
-        limits = router.effort_profiles[ceiling]
+        limits = router.effort_profiles[self.recovery.effort if self.recovery else ceiling]
         payload: dict[str, Any] = {
             "objective": context.objective,
             "evidence": evidence,
@@ -369,6 +372,12 @@ class Agent:
             if key in {"source", "commands"}:
                 evidence[key] = value
                 budget -= len(encode(value).encode("utf-8"))
+        if self.recovery:
+            focus = context.evidence.get("identified_context", {})
+            cost = len(encode(focus).encode("utf-8")) + 32
+            if focus and cost <= budget:
+                evidence["identified_context"] = focus
+                budget -= cost
         optional = [(key, value) for key, value in requested.items() if key not in evidence]
         optional.sort(key=lambda entry: len(encode(entry[1]).encode("utf-8")))
         for index, (key, value) in enumerate(optional):
@@ -379,7 +388,14 @@ class Agent:
             payload["routing_context"] = context.evidence["routing_context"]
         invalid = 0
         for _ in range(MAX_ROUNDS):
-            response = await self.router.infer(self.project, self.id, instructions, payload, schema)
+            if self.recovery:
+                self.store.apply_control(self.project)
+                if self.project.status != "ready":
+                    raise RecoverableFailure("tool_failure", "Recovery dispatch was stopped by operator control")
+                response = await self.router.infer(self.project, self.id, instructions, payload, schema,
+                                                   recovery=self.recovery)
+            else:
+                response = await self.router.infer(self.project, self.id, instructions, payload, schema)
             try:
                 raw = clean(json.loads(response.content))
                 if not isinstance(raw, dict):
@@ -431,9 +447,7 @@ class Agent:
                     detail=detail,
                 )
                 if invalid > spec.retries:
-                    raise FactoryError(
-                        f"{self.id} repeatedly returned an invalid structured result"
-                    ) from None
+                    raise RecoverableFailure("invalid_schema", f"{self.id} repeatedly returned an invalid structured result") from None
                 payload["correction"] = f"Correct the previous result. {detail}"
                 continue
             if result.tools:
@@ -451,4 +465,4 @@ class Agent:
                         "User simulation requires evidence from an actual CLI invocation"
                     )
             return result
-        raise FactoryError(f"{self.id} reached the tool round limit")
+        raise RecoverableFailure("tool_failure", f"{self.id} reached the tool round limit")
