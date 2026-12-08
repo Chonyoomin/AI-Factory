@@ -77,8 +77,13 @@ async def prepare_handoff(
     if any(path.exists() or path.is_symlink() for path in (runtime, development, execution)):
         raise FactoryError("Choose an empty handoff parent directory")
     prds = settings.root / "PRD"
-    if not all((prds / name).is_file() for name in ("PRD-01-BOOTSTRAP.pdf", "PRD-02-FACTORY.pdf")):
-        raise FactoryError("Both PRDs must be in the verified bootstrap")
+    try:
+        prd_inputs = {
+            f"PRD/{name}": (prds / name).read_bytes()
+            for name in ("PRD-01-BOOTSTRAP.pdf", "PRD-02-FACTORY.pdf")
+        }
+    except OSError as exc:
+        raise FactoryError("Supply both local PRDs in the bootstrap's PRD directory") from exc
     git.call(
         "worktree",
         "add",
@@ -103,6 +108,14 @@ async def prepare_handoff(
             path.write_bytes(blob)
             path.chmod(0o444)
             manifest[item.filename] = digest(blob)
+    for relative_path, blob in prd_inputs.items():
+        if relative_path in manifest:
+            continue
+        path = runtime / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob)
+        path.chmod(0o444)
+        manifest[relative_path] = digest(blob)
     execution.mkdir()
     record = {"bootstrap_revision": revision, "benchmark": verified_project, "files": manifest}
     manifest_path = runtime / "BOOTSTRAP-MANIFEST.json"

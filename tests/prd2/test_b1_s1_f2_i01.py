@@ -4,6 +4,8 @@ import shutil
 from pathlib import Path
 
 import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from factory import cli, subscriptions
 from factory.config import FactoryError, Settings
@@ -74,10 +76,35 @@ def save_benchmark(state, status="complete"):
 def test_self_plan_runs_verified_handoff_and_preserves_bootstrap(tmp_path, monkeypatch, capsys):
     bootstrap = tmp_path / "bootstrap"
     bootstrap.mkdir()
-    for name in ("AGENTS.md", "MODELS.md", "ROUTER.md", "SKILLS.md"):
+    for name in (".gitignore", "AGENTS.md", "MODELS.md", "ROUTER.md", "SKILLS.md"):
         shutil.copyfile(REPO / name, bootstrap / name)
-    for name in ("configs", "prompts", "skills", "PRD"):
+    for name in ("configs", "prompts", "skills"):
         shutil.copytree(REPO / name, bootstrap / name)
+    with (bootstrap / ".gitignore").open("a", encoding="utf-8") as rules:
+        rules.write("\n/PRD/\n")
+    (bootstrap / "PRD").mkdir()
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=144, height=144)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {
+                    NameObject("/F1"): DictionaryObject(
+                        {
+                            NameObject("/Type"): NameObject("/Font"),
+                            NameObject("/Subtype"): NameObject("/Type1"),
+                            NameObject("/BaseFont"): NameObject("/Helvetica"),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    contents = DecodedStreamObject()
+    contents.set_data(b"BT /F1 12 Tf 10 100 Td (Synthetic requirement) Tj ET")
+    page[NameObject("/Contents")] = contents
+    for name in ("PRD-01-BOOTSTRAP.pdf", "PRD-02-FACTORY.pdf"):
+        writer.write(bootstrap / "PRD" / name)
     (bootstrap / "src").mkdir()
     (bootstrap / "src/runtime.py").write_text("VERSION = 'synthetic'\n", encoding="utf-8")
     git = Git(bootstrap)
@@ -140,6 +167,13 @@ def test_self_plan_runs_verified_handoff_and_preserves_bootstrap(tmp_path, monke
     frozen = Path(result["bootstrap"]).resolve()
     development = Path(result["development"]).resolve()
     assert len({frozen, development, bootstrap.resolve()}) == 3
+    manifest = json.loads((frozen / "BOOTSTRAP-MANIFEST.json").read_text())["files"]
+    assert not git.call("ls-files", "--", "PRD/")
+    for source in (bootstrap / "PRD").iterdir():
+        relative_path = source.relative_to(bootstrap)
+        assert (frozen / relative_path).read_bytes() == source.read_bytes()
+        assert manifest[relative_path.as_posix()] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert not (development / relative_path).exists()
     project = Store(Path(result["state"])).get("factory-v1")
     assert project.candidate and project.head == revision and project.stage == "prd"
     assert Path(result["state"]).resolve() != store.home
