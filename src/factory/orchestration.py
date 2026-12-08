@@ -20,6 +20,9 @@ from factory.schemas import (
     AgentTask,
     Approval,
     Constraint,
+    ContextApproval,
+    ContextEntry,
+    ContextRecord,
     Evaluation,
     FailureEvidence,
     FileChange,
@@ -35,6 +38,7 @@ from factory.schemas import (
     MemoryRecord,
     Plan,
     PRDValidation,
+    ProjectContext,
     ReleaseApproval,
     ReleaseCandidate,
     RecoveryRoute,
@@ -147,6 +151,21 @@ class Workflow:
     def retrieve_memory(self, project_id: str, query: MemoryQuery) -> list[MemoryRecord]:
         return self.memory_backend.search(project_id, query)[:query.limit]
 
+    def retrieve_project_context(self, project_id: str) -> ProjectContext:
+        return self.store.project_context(project_id)
+
+    def project_context_fingerprint(self, project_id: str, entry: ContextEntry) -> str:
+        return self.store.project_context_fingerprint(project_id, entry)
+
+    def write_project_context(
+        self, project_id: str, entry: ContextEntry, approval: ContextApproval | None = None
+    ) -> ContextRecord:
+        """Record operator-attested context without changing the approved plan or PRD."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            return self.store.put_project_context(project_id, entry, approval)
+
     def register(
         self,
         project_id: str,
@@ -250,7 +269,9 @@ class Workflow:
                 if memory.active_task:
                     self.store.log(project.id, "working_memory_restored", task=memory.active_task,
                                    stage=memory.stage, checkpoint=memory.last_checkpoint,
-                                   repair_count=memory.repair_count)
+                                   repair_count=memory.repair_count,
+                                   context_fingerprint=fingerprint(memory.project_context.model_dump())
+                                   if memory.project_context is not None else None)
                 graph = StateGraph(GraphState)
 
                 def node(stage: str) -> Any:

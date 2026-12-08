@@ -350,6 +350,48 @@ class BudgetReservation(Contract):
     usage: dict[BudgetMetric, int]
 
 
+ContextKind = Literal["decision", "fact", "hypothesis"]
+
+
+class ContextEntry(Contract):
+    id: Identifier
+    key: Identifier
+    kind: ContextKind
+    text: str = Field(min_length=1, max_length=4000)
+    source: str = Field(min_length=1, max_length=500)
+    evidence_artifact: str | None = Field(default=None, min_length=1, max_length=200)
+    supersedes: Identifier | None = None
+    classification: Literal["project", "sensitive"] = "project"
+
+    @model_validator(mode="after")
+    def verify_kind_fields(self) -> "ContextEntry":
+        if self.kind == "fact" and not self.evidence_artifact:
+            raise ValueError("A fact requires durable verification evidence")
+        if self.supersedes is not None and (self.kind != "decision" or self.supersedes == self.id):
+            raise ValueError("A decision can only supersede an earlier decision")
+        return self
+
+
+class ContextApproval(Contract):
+    actor: str = Field(min_length=1, max_length=200)
+    approved: bool
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ContextRecord(Contract):
+    entry: ContextEntry
+    approval: ContextApproval | None = None
+    evidence_fingerprint: str | None = None
+
+
+class ProjectContext(Contract):
+    project_id: Identifier
+    decisions: list[ContextRecord] = Field(default_factory=list)
+    superseded: list[ContextRecord] = Field(default_factory=list)
+    facts: list[ContextRecord] = Field(default_factory=list)
+    hypotheses: list[ContextRecord] = Field(default_factory=list)
+
+
 class WorkingMemory(Contract):
     project_id: Identifier
     active_task: Identifier | None = None
@@ -362,6 +404,7 @@ class WorkingMemory(Contract):
     repair_count: int
     test_replays: int
     evaluation_index: int
+    project_context: ProjectContext | None = None
 
 
 class CommercialTokenCeiling(Contract):

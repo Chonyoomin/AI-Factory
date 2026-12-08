@@ -16,7 +16,7 @@ from pydantic import Field
 from factory.config import FactoryError
 from factory.memory import audit_record, checkpoint_records, normalize
 from factory.schemas import (
-    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, Plan, WorkingMemory,
+    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, Plan, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -26,6 +26,11 @@ SECRET_PATTERNS = (
     re.compile(
         r"(?i)(?:bearer\s+|(?:api[_-]?key|password|token)\s*[=:]\s*[\"']?)[A-Za-z0-9_./+\-]{6,}"
     ),
+)
+
+
+SENSITIVE_CONTEXT_ASSIGNMENT = re.compile(
+    r"(?i)\b(?:[a-z0-9]+_)*(?:token|password|secret(?:_access)?_key|api_?key|private_key)\s*[:=]"
 )
 
 
@@ -141,6 +146,14 @@ class Store:
                     record TEXT NOT NULL, searchable TEXT NOT NULL,
                     PRIMARY KEY(project, kind, source_id)
                 );
+                CREATE TABLE IF NOT EXISTS project_context (
+                    project TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
+                    kind TEXT NOT NULL, context_key TEXT NOT NULL, supersedes TEXT,
+                    PRIMARY KEY (project, id),
+                    UNIQUE (project, supersedes)
+                );
+                CREATE INDEX IF NOT EXISTS project_context_key
+                    ON project_context (project, kind, context_key);
                 CREATE TABLE IF NOT EXISTS control (
                     project TEXT PRIMARY KEY, action TEXT NOT NULL
                 );
@@ -228,6 +241,7 @@ class Store:
                 pending_fingerprint=project.pending_fingerprint, approval=approval,
                 repair_count=project.repairs, test_replays=project.test_replay,
                 evaluation_index=project.eval_index,
+                project_context=self._project_context(conn, project_id),
             )
             return project, memory
 
@@ -269,6 +283,105 @@ class Store:
             self._log(conn, project.id, kind, details)
             if artifacts:
                 self._checkpoint_memory(conn, project.id, kind, details, artifacts)
+
+    @staticmethod
+    def _project_context(conn: sqlite3.Connection, project_id: str) -> ProjectContext:
+        rows = conn.execute(
+            "SELECT value, supersedes FROM project_context WHERE project = ? ORDER BY context_key, id",
+            (project_id,),
+        ).fetchall()
+        superseded = {previous for _, previous in rows if previous is not None}
+        context = ProjectContext(project_id=project_id)
+        for value, _ in rows:
+            record = ContextRecord.model_validate_json(value)
+            entry = record.entry
+            if entry.kind == "decision":
+                (context.superseded if entry.id in superseded else context.decisions).append(record)
+            elif entry.kind == "fact":
+                context.facts.append(record)
+            else:
+                context.hypotheses.append(record)
+        return context
+
+    def project_context(self, project_id: str) -> ProjectContext:
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            self._project_row(conn, project_id)
+            return self._project_context(conn, project_id)
+
+    @staticmethod
+    def _context_authorization(
+        conn: sqlite3.Connection, project: Project, entry: ContextEntry
+    ) -> tuple[str, str | None]:
+        required = conn.execute(
+            "SELECT value FROM artifact WHERE project = ? AND name = 'REQUIREMENTS.json'", (project.id,)
+        ).fetchone()
+        evidence = None
+        if entry.evidence_artifact:
+            row = conn.execute("SELECT value FROM artifact WHERE project = ? AND name = ?",
+                               (project.id, entry.evidence_artifact)).fetchone()
+            if row is None:
+                raise FactoryError("Project context evidence is unavailable")
+            evidence = fingerprint(json.loads(row[0]))
+        value = {
+            "scope": "project_context", "project_id": project.id, "head": project.head,
+            "requirements": fingerprint(json.loads(required[0])) if required is not None else None,
+            "entry": entry.model_dump(), "evidence": evidence,
+        }
+        return fingerprint(value), evidence
+
+    def project_context_fingerprint(self, project_id: str, entry: ContextEntry) -> str:
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            project = self._project_row(conn, project_id)
+            return self._context_authorization(conn, project, entry)[0]
+
+    def put_project_context(
+        self, project_id: str, entry: ContextEntry, approval: ContextApproval | None
+    ) -> ContextRecord:
+        entry = ContextEntry.model_validate(entry.model_dump())
+        if approval is not None:
+            approval = ContextApproval.model_validate(approval.model_dump())
+        fields = [entry.text, entry.source, entry.id, entry.key, entry.evidence_artifact or ""]
+        if approval is not None:
+            fields.append(approval.actor)
+        if entry.classification == "sensitive" or any(
+            redact(value) != value or SENSITIVE_CONTEXT_ASSIGNMENT.search(value) for value in fields
+        ):
+            raise FactoryError("Project context rejected sensitive data")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            project = self._project_row(conn, project_id)
+            existing = conn.execute("SELECT value FROM project_context WHERE project = ? AND id = ?",
+                                    (project.id, entry.id)).fetchone()
+            if existing is not None:
+                prior = ContextRecord.model_validate_json(existing[0])
+                if prior.entry == entry and prior.approval == approval:
+                    return prior
+                raise FactoryError("A project context record ID cannot be rewritten")
+            expected, evidence = self._context_authorization(conn, project, entry)
+            if approval is None and entry.kind != "hypothesis":
+                raise FactoryError("A project context fact or decision requires approval")
+            if approval is not None and (not approval.approved or approval.fingerprint != expected):
+                raise FactoryError("The project context approval is stale or denied")
+            if entry.kind == "decision":
+                active = conn.execute(
+                    """SELECT d.id FROM project_context d
+                       WHERE d.project = ? AND d.kind = 'decision' AND d.context_key = ?
+                       AND NOT EXISTS (SELECT 1 FROM project_context s
+                                       WHERE s.project = d.project AND s.supersedes = d.id)""",
+                    (project.id, entry.key),
+                ).fetchone()
+                if entry.supersedes != (active[0] if active is not None else None):
+                    raise FactoryError("A replacement must reference the current decision for this project and key")
+            record = ContextRecord(entry=entry, approval=approval, evidence_fingerprint=evidence)
+            conn.execute("INSERT INTO project_context VALUES (?, ?, ?, ?, ?, ?)",
+                         (project.id, entry.id, record.model_dump_json(), entry.kind, entry.key, entry.supersedes))
+            self._log(conn, project.id, "project_context_written", {
+                "entry": entry.id, "kind": entry.kind, "supersedes": entry.supersedes,
+                "approval": approval.fingerprint if approval is not None else None,
+            })
+            return record
 
     def put_memory(self, project_id: str, record: MemoryRecord) -> None:
         if not project_id.strip():
@@ -319,6 +432,16 @@ class Store:
             self._put_memory(conn, project, record)
 
     def _artifacts(self, conn: sqlite3.Connection, project: str, artifacts: dict[str, Any]) -> None:
+        if "REQUIREMENTS.json" in artifacts:
+            approved = conn.execute(
+                "SELECT value FROM artifact WHERE project = ? AND name = 'approval-plan.json'", (project,)
+            ).fetchone()
+            previous = conn.execute(
+                "SELECT value FROM artifact WHERE project = ? AND name = 'REQUIREMENTS.json'", (project,)
+            ).fetchone()
+            if approved is not None and Approval.model_validate_json(approved[0]).approved and previous is not None:
+                if previous[0] != encode(clean(artifacts["REQUIREMENTS.json"])):
+                    raise FactoryError("The workflow cannot replace approved requirements")
         conn.executemany(
             "INSERT OR REPLACE INTO artifact VALUES (?, ?, ?)",
             [(project, name, encode(clean(value))) for name, value in artifacts.items()],
