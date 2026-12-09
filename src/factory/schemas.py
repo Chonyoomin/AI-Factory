@@ -283,6 +283,13 @@ class AgentResult(Contract):
     tools: list[ToolCall] = Field(default_factory=list, max_length=8)
 
 
+ValidationProfileKind = Literal["python_cli", "api", "web"]
+ValidationCategory = Literal[
+    "syntax", "formatting", "linting", "types", "unit", "integration", "regression",
+    "build", "security", "dependencies", "unauthorized_changes",
+]
+
+
 class Validation(Contract):
     command: list[str]
     environment: Text
@@ -295,6 +302,19 @@ class Validation(Contract):
     @property
     def passed(self) -> bool:
         return self.exit_code == 0 and not self.timed_out
+
+
+class ProfileCheckResult(Contract):
+    category: ValidationCategory
+    mandatory: bool
+    result: Validation
+    artifact_references: list[Text] = Field(min_length=1)
+
+
+class ProfileValidation(Contract):
+    profile: ValidationProfileKind
+    revision: Text
+    checks: list[ProfileCheckResult]
 
 
 class Approval(Contract):

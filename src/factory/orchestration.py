@@ -8,9 +8,9 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from factory.agents import OUTPUTS, Agent
-from factory.config import FactoryError, Settings
+from factory.config import FactoryError, Settings, ValidationProfile
 from factory.documents import declared_requirement_ids, load_sections
-from factory.execution import DockerRunner, RecoverableFailure
+from factory.execution import DockerRunner, RecoverableFailure, protected_profile_path, run_validation_profile
 from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
@@ -39,6 +39,8 @@ from factory.schemas import (
     Plan,
     PRDValidation,
     ProjectContext,
+    ProfileCheckResult,
+    ProfileValidation,
     ReleaseApproval,
     ReleaseCandidate,
     RecoveryRoute,
@@ -51,6 +53,7 @@ from factory.schemas import (
     TaskState,
     ValidatedIntake,
     Validation,
+    ValidationProfileKind,
 )
 from factory.security import Git, Workspace, assert_disjoint, digest, matches, validate_task
 
@@ -471,6 +474,8 @@ class Workflow:
             project = self.store.get(project_id)
             if project.status != "waiting" or not project.question:
                 raise FactoryError("No agent question is awaiting an answer")
+            if project.waiting_agent == "validation_operator":
+                return self._answer_profile_operator_review(project, text)
             key = self._answers_key(project)
             answers = self._get(project, key, [])
             answers.append({"question": project.question, "answer": redact(text)[:1200]})
@@ -636,7 +641,8 @@ class Workflow:
 
     async def _step(self, project: Project, ws: Workspace) -> None:
         stage = project.stage
-        if stage not in {*TEST_STAGES, "checkpoint"}:
+        profile_validation = stage == "validation" and self._profile_for(project) is not None
+        if stage not in {*TEST_STAGES, "checkpoint"} and not profile_validation:
             self._assert_snapshot(project, ws)
         if stage == "recovery":
             await self._recover(project, ws)
@@ -1420,6 +1426,12 @@ class Workflow:
             "security": self.settings.security.model_dump(),
             "agents": self.settings.agents.model_dump(),
         }
+        profile = self._profile_for(project)
+        if profile is not None:
+            policy = profile[1].model_dump()
+            if not profile[1].protected_paths:
+                policy.pop("protected_paths")
+            value["validation_profile"] = {"kind": profile[0], "profile": policy}
         if trace is None:
             trace = self._get(project, "ISSUE_TASK_TRACE.json", None)
         if trace is not None:
@@ -1752,9 +1764,115 @@ class Workflow:
             if len(change.content.encode()) > ws.config.max_file_bytes:
                 raise FactoryError("Proposed edit exceeds the workspace file limit")
 
+    def _profile_for(self, project: Project) -> tuple[ValidationProfileKind, ValidationProfile] | None:
+        configured = getattr(self.settings, "validation_profiles", None)
+        if configured is None or project.id not in configured.projects:
+            return None
+        kind = configured.projects[project.id]
+        return kind, configured.profiles[kind]
+
+    def _profile_operator_scope(self, project: Project, task: AgentTask, ws: Workspace) -> dict[str, Any]:
+        selected = self._profile_for(project)
+        protected_paths = selected[1].protected_paths if selected else []
+        changes = {
+            path: {"before": project.baseline.get(path), "after": project.inventory.get(path)}
+            for path in sorted(project.baseline.keys() | project.inventory.keys())
+            if project.baseline.get(path) != project.inventory.get(path)
+            and (protected_profile_path(path) or matches(path, protected_paths))
+        }
+        within_scope = all(
+            matches(path, task.allowed_paths) and matches(path, ws.config.write_paths) for path in changes
+        )
+        return {"project": project.id, "task": task.task_id, "revision": self._revision(project),
+                "changes": changes, "within_scope": within_scope}
+
+    def _profile_operator_review(self, project: Project, task: AgentTask, ws: Workspace) -> bool:
+        scope = self._profile_operator_scope(project, task, ws)
+        if not scope["changes"]:
+            return True
+        self._assert_snapshot(project, ws)
+        if self._task_plan(project)[project.task_index] != task:
+            raise FactoryError("The protected changes do not match the approved task")
+        exact = fingerprint(scope)
+        key = f"{task.task_id}-profile-operator-review.json"
+        prior = self._get(project, key, {})
+        if prior.get("fingerprint") == exact:
+            if prior.get("status") == "approved" and scope["within_scope"]:
+                return True
+            if prior.get("status") == "rejected":
+                raise FactoryError("The operator rejected protected changes for this revision")
+        request = scope | {"fingerprint": exact, "status": "pending"}
+        project.status = "waiting"
+        project.waiting_agent = "validation_operator"
+        project.question = (
+            f"Review {len(scope['changes'])} protected changes in {key}. "
+            f"Use 'approve {exact}' to accept changes within the approved plan, or 'reject {exact}'."
+        )
+        self.store.checkpoint(project, "validation_policy_review_requested", {"task": task.task_id},
+                              {key: request})
+        return False
+
+    def _answer_profile_operator_review(self, project: Project, text: str) -> Project:
+        task = self._task_plan(project)[project.task_index]
+        key = f"{task.task_id}-profile-operator-review.json"
+        pending = self.store.artifact(project.id, key)
+        ws = Workspace(Path(project.workspace), self.settings.security)
+        with self.store.lock(f"workspace:{ws.root}"):
+            self._assert_snapshot(project, ws)
+            current = self._profile_operator_scope(project, task, ws)
+            expected = fingerprint(current)
+            response = text.strip().split()
+            if (
+                project.stage != "validation" or pending.get("status") != "pending"
+                or pending.get("fingerprint") != expected or len(response) != 2
+                or response[0] not in {"approve", "reject"} or response[1] != expected
+            ):
+                raise FactoryError("Review must match the active protected-change fingerprint")
+            approved = response[0] == "approve"
+            if approved and not current["within_scope"]:
+                raise FactoryError("Protected paths outside the approved plan require a separately approved task")
+            status = "approved" if approved else "rejected"
+            project.status = "ready" if approved else "blocked"
+            project.stop_reason = None if approved else "The operator rejected protected changes"
+            project.question = None
+            project.waiting_agent = None
+            decision = current | {"fingerprint": expected, "status": status, "actor": "operator"}
+            self.store.checkpoint(project, "validation_policy_review_decided", {"task": task.task_id, "status": status},
+                                  {key: decision, f"{task.task_id}-profile-operator-review-{expected}.json": decision})
+            return project
+
+    def _profile_integrity(self, project: Project, task: AgentTask, ws: Workspace, artifact: str) -> ProfileCheckResult:
+        try:
+            self._assert_snapshot(project, ws)
+            tasks = self._task_plan(project)
+            if project.task_index >= len(tasks) or tasks[project.task_index] != task:
+                raise FactoryError("The validation task or its acceptance criteria do not match the approved plan")
+            changed = {path for path in project.baseline.keys() | project.inventory.keys()
+                       if project.baseline.get(path) != project.inventory.get(path)}
+            for path in sorted(changed):
+                if path in project.baseline and matches(path, ws.config.test_paths):
+                    raise FactoryError("Existing tests are protected")
+                if not matches(path, task.allowed_paths) or not matches(path, ws.config.write_paths):
+                    raise FactoryError("Validation detected a change outside the approved scope")
+        except FactoryError as exc:
+            result = Validation(command=["factory", "workspace-integrity"], environment="factory:workspace",
+                                exit_code=1, stdout="", stderr=redact(str(exc)), duration_ms=0)
+        else:
+            result = Validation(command=["factory", "workspace-integrity"], environment="factory:workspace",
+                                exit_code=0, stdout="Approved task and workspace verified", stderr="", duration_ms=0)
+        return ProfileCheckResult(category="unauthorized_changes", mandatory=True, result=result,
+                                  artifact_references=[artifact])
+
     def _validate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         red = project.stage == "red"
         results: list[Validation] = []
+        selected = None if red else self._profile_for(project)
+        if selected and not self._profile_operator_review(project, task, ws):
+            return
+        revision = self._revision(project)
+        profile_artifact = f"{task.task_id}-profile-validation-{revision}.json"
+        checks = [self._profile_integrity(project, task, ws, profile_artifact)] if selected else []
+        integrity_ok = all(check.result.passed for check in checks)
         profiles = {tuple(item.argv): item for item in ws.config.commands.values()}
         with ExitStack() as stack:
             target = ws
@@ -1766,7 +1884,7 @@ class Workflow:
                         file = target.path(path)
                         file.parent.mkdir(parents=True, exist_ok=True)
                         file.write_bytes(ws.read(path))
-            for command in task.validation_commands:
+            for command in task.validation_commands if integrity_ok else []:
                 if red and profiles[tuple(command)].red_exit_code is None:
                     continue
                 result = self.runner.run(target, command, "run_tests")
@@ -1779,9 +1897,16 @@ class Workflow:
                     test_replay=project.test_replay,
                     result=result.model_dump(),
                 )
+        if selected and integrity_ok:
+            checks.extend(run_validation_profile(self.runner, ws, selected[1], profile_artifact))
+            checks[0] = self._profile_integrity(project, task, ws, profile_artifact)
+        results.extend(check.result for check in checks if check.mandatory)
         key = f"{task.task_id}-{project.stage}.json"
-        revision = self._revision(project)
         record = {key: [result.model_dump() for result in results]}
+        if selected:
+            report = ProfileValidation(profile=selected[0], revision=revision, checks=checks).model_dump()
+            record[f"{task.task_id}-profile-validation.json"] = report
+            record[profile_artifact] = report
         latest = f"_{key.removesuffix('.json')}-revision.json"
         prior_revision = self._get(project, latest, None)
         if prior_revision and prior_revision != revision:
@@ -1807,7 +1932,9 @@ class Workflow:
                 )
             self._move(project, "validation" if project.test_replay else "coding")
             return
-        if project.candidate or all(item.passed for item in results):
+        if not integrity_ok or any(check.mandatory and not check.result.passed for check in checks):
+            self._repair_validation(project, task)
+        elif project.candidate or all(item.passed for item in results):
             self._move(project, "review")
         else:
             self._repair_validation(project, task)

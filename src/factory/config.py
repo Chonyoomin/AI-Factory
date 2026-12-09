@@ -3,12 +3,12 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import yaml
 from pydantic import Field, field_validator, model_validator
 
-from factory.schemas import Contract, Identifier, Tool
+from factory.schemas import Contract, Identifier, Tool, ValidationCategory, ValidationProfileKind
 
 AGENT_IDS = (
     "intent",
@@ -219,6 +219,51 @@ class SecurityConfig(Contract):
     protected_names: list[str]
 
 
+class ProfileCheck(Contract):
+    command: Identifier | None = None
+    mandatory: bool = True
+
+
+class ValidationProfile(Contract):
+    checks: dict[ValidationCategory, ProfileCheck]
+    protected_paths: list[str] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def verify_checks(self) -> "ValidationProfile":
+        for path in self.protected_paths:
+            parts = path.removesuffix("/").split("/")
+            if any(part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_. -]+", part) for part in parts):
+                raise ValueError("Protected review paths must be workspace-relative files or directory scopes")
+        if set(self.checks) != set(get_args(ValidationCategory)):
+            raise ValueError("A validation profile must cover every validation category")
+        for category, check in self.checks.items():
+            if category == "unauthorized_changes":
+                if check.command is not None or not check.mandatory:
+                    raise ValueError("Workspace integrity is a mandatory built-in validation check")
+            elif check.command is None:
+                raise ValueError("Validation checks must name an authorized command")
+        return self
+
+
+class ValidationProfiles(Contract):
+    profiles: dict[ValidationProfileKind, ValidationProfile]
+    projects: dict[Identifier, ValidationProfileKind] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def verify_projects(self) -> "ValidationProfiles":
+        if set(self.projects.values()) - self.profiles.keys():
+            raise ValueError("A project selects an undefined validation profile")
+        return self
+
+    def verify_commands(self, security: SecurityConfig) -> None:
+        for profile in self.profiles.values():
+            for check in profile.checks.values():
+                if check.command is not None:
+                    command = security.commands.get(check.command)
+                    if command is None or "run_tests" not in command.tools:
+                        raise FactoryError("A validation profile command is outside the run_tests allowlist")
+
+
 class Settings:
     def __init__(self, root: Path, *, subscriptions: bool = False):
         self.root = root.resolve(strict=True)
@@ -246,9 +291,12 @@ class Settings:
             }
         self.skills = SkillConfig.model_validate(read_yaml(self.root / "SKILLS.md", True))
         self.router = RouterConfig.model_validate(read_yaml(self.root / "ROUTER.md", True))
-        self.security = SecurityConfig.model_validate(
-            read_yaml(self.root / "configs/security.yaml")
-        )
+        security = read_yaml(self.root / "configs/security.yaml")
+        profiles = security.pop("validation_profiles", None) if isinstance(security, dict) else None
+        self.security = SecurityConfig.model_validate(security)
+        self.validation_profiles = ValidationProfiles.model_validate(profiles) if profiles is not None else None
+        if self.validation_profiles is not None:
+            self.validation_profiles.verify_commands(self.security)
         ids = set(AGENT_IDS)
         if any(
             set(mapping) != ids

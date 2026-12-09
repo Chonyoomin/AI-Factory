@@ -1,14 +1,15 @@
+import re
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, get_args
 
-from factory.config import FactoryError
+from factory.config import FactoryError, ValidationProfile
 from factory.persistence import redact
-from factory.schemas import FailureEvidence, FailureKind, Tool, Validation
+from factory.schemas import FailureEvidence, FailureKind, ProfileCheckResult, Tool, Validation, ValidationCategory
 from factory.security import Workspace
 
 OUTPUT_LIMIT = 12_000
@@ -163,3 +164,57 @@ class DockerRunner:
                 duration_ms=round((time.monotonic() - start) * 1000),
                 timed_out=timed_out,
             )
+
+
+def protected_profile_path(path: str) -> bool:
+    parts = Path(path.casefold()).parts
+    if not parts:
+        return False
+    name = parts[-1]
+    protected_directories = {
+        "config", "configs", ".github", ".gitlab", "policy", "policies", "security",
+        "requirements", "constraints", "dependencies",
+    }
+    protected_names = {
+        "agents.md", "models.md", "router.md", "github_push.md", "skills.md", "dockerfile",
+        "security.md", "security.yaml", "security.yml", "security.json", "public_files.txt",
+        "bootstrap-manifest.json", "pyproject.toml", "setup.py", "setup.cfg", "pipfile",
+        "environment.yml", "environment.yaml", "package.json", "npm-shrinkwrap.json",
+        "pnpm-workspace.yaml", "deno.json", "deno.jsonc", "go.mod", "go.sum", "cargo.toml",
+        "gemfile", "composer.json", "pom.xml", "build.gradle", "build.gradle.kts",
+        ".npmrc", ".yarnrc", ".yarnrc.yml", ".yarnrc.yaml", ".pre-commit-config.yaml",
+        ".pre-commit-config.yml", ".python-version", ".node-version", ".nvmrc",
+        "tox.ini", "noxfile.py", "manifest.in", "uv.toml", "pylock.toml",
+    }
+    return (
+        bool(protected_directories.intersection(parts[:-1]))
+        or parts == ("src", "factory", "security.py")
+        or name in protected_names
+        or name.startswith(("dockerfile.", "security-policy."))
+        or name.endswith((".lock", ".lockb", ".lock.hcl", "-lock.json", "-lock.yaml", "-lock.yml"))
+        or (name.endswith((".txt", ".in")) and (name.startswith(("requirements", "constraints"))
+            or bool(re.search(r"[-_.](?:requirements|constraints)[-_.]", name))))
+    )
+
+
+def run_validation_profile(
+    runner: DockerRunner, workspace: Workspace, profile: ValidationProfile, artifact: str
+) -> list[ProfileCheckResult]:
+    records = []
+    for category in get_args(ValidationCategory):
+        spec = profile.checks[category]
+        if spec.command is None:
+            continue
+        command = workspace.config.commands.get(spec.command)
+        if command is None or "run_tests" not in command.tools:
+            raise FactoryError("A validation profile command is outside the runtime allowlist")
+        try:
+            result = runner.run(workspace, command.argv, "run_tests")
+            if result.command != command.argv:
+                raise FactoryError("The runner receipt does not match the authorized profile command")
+        except FactoryError as exc:
+            result = Validation(command=command.argv, environment="factory:runner", exit_code=1,
+                                stdout="", stderr=redact(str(exc)), duration_ms=0)
+        records.append(ProfileCheckResult(category=category, mandatory=spec.mandatory, result=result,
+                                          artifact_references=[artifact]))
+    return records
