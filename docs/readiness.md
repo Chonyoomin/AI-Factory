@@ -42,3 +42,9 @@ The trusted operator can call `Workflow.handoff_release` with the completed work
 Document, prompt, and document-plus-supplement intake share the PRD approval, planning, evaluation, and checkpoint gates. A material supplement produces a proposed revision for approval. The ingestion record retains the original inputs and the exact approved revision.
 
 The bootstrap handoff records the frozen baseline identity when it creates a candidate. Release verification compares the registry, adapter contracts, and pinned skills with that baseline and records `BOOTSTRAP_COMPATIBILITY.json` with both revisions and the manifest digest. A missing or changed declared baseline blocks this verification.
+
+## Paired Caveman benchmark
+
+Run `Agent.benchmark_caveman` for an approved coding or debugging task with a fixed model and a common quality assessor. It produces proposal-only responses in two runs with the same task, workspace and rubric. The report records provider-reported input and output tokens, signed token savings, and the quality checks for both runs.
+
+Use fixture runs to exercise report arithmetic. Use provider-tagged reports for measured results. The project store retains the report with the task, workspace fingerprint and pinned skill revision.

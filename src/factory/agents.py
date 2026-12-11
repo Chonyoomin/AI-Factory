@@ -2,19 +2,23 @@ import ast
 import difflib
 import json
 import re
-from typing import Any, Protocol
+from collections.abc import Callable
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
 from factory.config import FactoryError, Settings
 from factory.execution import DockerRunner, RecoverableFailure
 from factory.models import Router, provider_schema
-from factory.persistence import Project, Store, clean, encode
+from factory.persistence import Project, Store, clean, encode, fingerprint
 from factory.schemas import (
     AgentContext,
     AgentResult,
     AgentTask,
     Architecture,
+    CavemanBenchmarkArm,
+    CavemanBenchmarkReport,
+    CavemanQuality,
     Contract,
     Evaluation,
     Ingestion,
@@ -24,9 +28,10 @@ from factory.schemas import (
     RecoveryRoute,
     Review,
     ToolCall,
+    Usage,
 )
 from factory.security import Git, Workspace, digest, matches
-from factory.skills import Skills
+from factory.skills import Skills, caveman_applicability, compare_caveman
 
 
 class BaseAgent(Protocol):
@@ -272,6 +277,8 @@ class Agent:
         *,
         proposal_only: bool = False,
         recovery: RecoveryRoute | None = None,
+        benchmark_mode: Literal["baseline", "caveman"] | None = None,
+        benchmark_model: str | None = None,
     ):
         self.settings = settings
         self.store = store
@@ -283,7 +290,78 @@ class Agent:
         self.allow_commands = allow_commands
         self.proposal_only = proposal_only
         self.recovery = recovery
+        self.benchmark_mode = benchmark_mode
+        self.benchmark_model = benchmark_model
         self.skills = Skills(settings)
+
+    async def benchmark_caveman(
+        self, task: AgentTask, context: AgentContext, *, model: str,
+        assess: Callable[[AgentResult], CavemanQuality],
+    ) -> CavemanBenchmarkReport:
+        if self.id not in {"coder", "debugger"} or caveman_applicability(self.id, task, self.allow_commands):
+            raise FactoryError("The paired benchmark requires an authorized source task")
+        if model not in self.settings.models.models or "caveman" not in self.skills.assigned(self.id):
+            raise FactoryError("The benchmark requires a configured model and an assigned Caveman skill")
+        if context.project_id != self.project.id or context.task != task:
+            raise FactoryError("The paired benchmark must use the same registered task and context")
+        with self.store.lock(self.project.id):
+            project = self.store.get(self.project.id)
+            if project.inventory != self.workspace.snapshot() or project.head != self.project.head:
+                raise FactoryError("The benchmark workspace does not match the registered project inventory")
+            case = fingerprint({"head": project.head, "inventory": project.inventory,
+                                "task": task.model_dump(), "context": context.model_dump()})
+            arms = []
+            for mode in ("baseline", "caveman"):
+                previous = max((record.sequence for record in self.store.records(project.id)), default=0)
+                trial = Agent(self.settings, self.store, self.router, project, self.workspace, self.runner, self.id,
+                              allow_commands=True, proposal_only=True, benchmark_mode=mode, benchmark_model=model)
+                result = await trial.execute(task, context)
+                if not result.changes or result.question:
+                    raise FactoryError("The benchmark model did not return a completed source proposal")
+                records = [
+                    record for record in self.store.records(project.id)
+                    if record.sequence > previous and record.data.get("agent") == self.id
+                    and record.kind in {"model", "model_failure"}
+                ]
+                if not records or any(record.kind != "model" for record in records):
+                    raise FactoryError("The benchmark needs complete usage evidence for every model call")
+                identities = {(r.data.get("model"), r.data.get("model_id"), r.data.get("effort")) for r in records}
+                _, model_id, effort = next(iter(identities))
+                if len(identities) != 1 or not model_id or any(record.data.get("model") != model for record in records):
+                    raise FactoryError("The measured model changed during a paired benchmark arm")
+                usage = [Usage.model_validate(record.data.get("usage")) for record in records]
+                if any(item.input_tokens is None or item.output_tokens is None for item in usage):
+                    raise FactoryError("The benchmark provider did not report actual input and output tokens")
+                in_scope = len({change.path for change in result.changes}) == len(result.changes) and all(
+                    matches(change.path, task.allowed_paths)
+                    and matches(change.path, self.workspace.config.write_paths)
+                    and not matches(change.path, self.workspace.config.test_paths)
+                    and change.before_sha256 == project.inventory.get(change.path)
+                    for change in result.changes
+                )
+                if in_scope:
+                    for change in result.changes:
+                        self.workspace.path(change.path)
+                    quality = assess(result)
+                else:
+                    quality = CavemanQuality(behavior=False, readability=False, error_handling=False,
+                                             typed_contracts=False, scope=False, security=False, evidence=False)
+                arms.append(CavemanBenchmarkArm(
+                    mode=mode, model=f"{model_id}:{effort}",
+                    input_tokens=sum(item.input_tokens or 0 for item in usage),
+                    output_tokens=sum(item.output_tokens or 0 for item in usage),
+                    quality=quality.model_copy(update={"scope": in_scope and quality.scope}),
+                    measurement="fixture" if any(r.data.get("controls", {}).get("fixture") for r in records)
+                    else "provider",
+                ))
+                if self.workspace.snapshot() != project.inventory:
+                    raise FactoryError("The workspace changed during proposal-only benchmarking")
+            revision = self.settings.skills.skills["caveman"].revision
+            report = compare_caveman(self.id, task.task_id, case, revision, arms[0], arms[1])
+            self.store.checkpoint(project, "caveman_benchmark", {"task": task.task_id, "case": case}, {
+                f"{task.task_id}-caveman-{case}.json": report.model_dump(),
+            })
+            return report
 
     async def execute(self, task: AgentTask | None, context: AgentContext) -> AgentResult:
         spec = self.settings.agents.agents[self.id]
@@ -297,6 +375,14 @@ class Agent:
         instructions = INSTRUCTIONS + "\n" + prompt.read_text(encoding="utf-8")
         for skill in self.skills.assigned(self.id):
             pin = self.settings.skills.skills[skill]
+            if skill == "caveman":
+                reason = ("paired baseline" if self.benchmark_mode == "baseline"
+                          else caveman_applicability(self.id, task, self.allow_commands))
+                if reason is not None:
+                    self.store.log(self.project.id, "caveman_invocation", agent=self.id,
+                                   task=task.task_id if task else None, pin=pin.revision,
+                                   applied=False, reason=reason, benchmark=self.benchmark_mode)
+                    continue
             self.skills.read(skill, "SKILL.md")
             for resource in pin.files:
                 if resource not in {"SKILL.md", "LICENSE", "LICENSE-MIT", "NOTICE"}:
@@ -304,6 +390,10 @@ class Agent:
             self.store.log(
                 self.project.id, "skill", agent=self.id, skill=skill, revision=pin.revision
             )
+            if skill == "caveman":
+                self.store.log(self.project.id, "caveman_invocation", agent=self.id,
+                               task=task.task_id if task else None, pin=pin.revision,
+                               applied=True, benchmark=self.benchmark_mode)
             references = ", ".join(name for name in pin.files if name.endswith(".md"))
             instructions += f"\n{skill}: {pin.guidance} References via load_artifact under skill/{skill}/: {references}."
         if (
@@ -394,6 +484,9 @@ class Agent:
                     raise RecoverableFailure("tool_failure", "Recovery dispatch was stopped by operator control")
                 response = await self.router.infer(self.project, self.id, instructions, payload, schema,
                                                    recovery=self.recovery)
+            elif self.benchmark_model is not None:
+                response = await self.router.infer(self.project, self.id, instructions, payload, schema,
+                                                   model_override=self.benchmark_model)
             else:
                 response = await self.router.infer(self.project, self.id, instructions, payload, schema)
             try:

@@ -1,4 +1,8 @@
+from pathlib import PurePosixPath
+from typing import Literal
+
 from factory.config import FactoryError, Settings
+from factory.schemas import AgentTask, CavemanBenchmarkArm, CavemanBenchmarkReport
 from factory.security import digest
 
 
@@ -49,3 +53,39 @@ class Skills:
                 self.read(name, relative)
         for agent in self.settings.agents.agents:
             self.assigned(agent)
+
+
+SOURCE_DIRECTORIES = {"src", "app", "lib", "packages"}
+SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".cs"}
+
+
+def caveman_applicability(role: str, task: AgentTask | None, can_write: bool) -> str | None:
+    if role not in {"coder", "debugger"} or task is None or not can_write:
+        return "no source-edit authorization"
+    for scope in task.allowed_paths:
+        path = PurePosixPath(scope)
+        first = path.parts[0] if path.parts else ""
+        if first not in {"tests", "docs", "configs", "prompts"} and (
+            first in SOURCE_DIRECTORIES or path.suffix in SOURCE_SUFFIXES
+        ):
+            return None
+    return "non-source task"
+
+
+def compare_caveman(
+    role: Literal["coder", "debugger"], task_id: str, case: str, revision: str,
+    baseline: CavemanBenchmarkArm, applied: CavemanBenchmarkArm,
+) -> CavemanBenchmarkReport:
+    if (baseline.mode != "baseline" or applied.mode != "caveman"
+            or baseline.model != applied.model or baseline.measurement != applied.measurement):
+        raise FactoryError("Caveman benchmark runs are not comparable")
+    baseline_quality = baseline.quality.model_dump()
+    applied_quality = applied.quality.model_dump()
+    input_savings = baseline.input_tokens - applied.input_tokens
+    output_savings = baseline.output_tokens - applied.output_tokens
+    return CavemanBenchmarkReport(
+        role=role, task_id=task_id, case=case, skill_revision=revision, measurement=baseline.measurement,
+        baseline=baseline, applied=applied, input_savings=input_savings, output_savings=output_savings,
+        total_savings=input_savings + output_savings,
+        quality_preserved=all(baseline_quality.values()) and all(applied_quality.values()),
+    )

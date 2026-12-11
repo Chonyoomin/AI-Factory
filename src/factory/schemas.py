@@ -504,6 +504,39 @@ class ModelResponse(Contract):
     effective_controls: dict[str, Any] = Field(default_factory=dict)
 
 
+class CavemanQuality(Contract):
+    behavior: bool
+    readability: bool
+    error_handling: bool
+    typed_contracts: bool
+    scope: bool
+    security: bool
+    evidence: bool
+
+
+class CavemanBenchmarkArm(Contract):
+    mode: Literal["baseline", "caveman"]
+    model: Text
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    quality: CavemanQuality
+    measurement: Literal["provider", "fixture"]
+
+
+class CavemanBenchmarkReport(Contract):
+    role: Literal["coder", "debugger"]
+    task_id: Identifier
+    case: Text
+    skill_revision: Text
+    measurement: Literal["provider", "fixture"]
+    baseline: CavemanBenchmarkArm
+    applied: CavemanBenchmarkArm
+    input_savings: int
+    output_savings: int
+    total_savings: int
+    quality_preserved: bool
+
+
 class ExecutionRecord(Contract):
     sequence: int
     project_id: Identifier
