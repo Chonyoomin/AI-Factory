@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from factory.agents import OUTPUTS, Agent
 from factory.config import FactoryError, Settings, ValidationProfile
 from factory.documents import declared_requirement_ids, load_sections
-from factory.execution import DockerRunner, RecoverableFailure, protected_profile_path, run_validation_profile
+from factory.execution import DockerRunner, RecoverableFailure, expected_test_failure, protected_profile_path, run_validation_profile
 from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
@@ -51,6 +51,9 @@ from factory.schemas import (
     SourceSection,
     SupplementedIntakeSource,
     TaskState,
+    TddCycle,
+    TddException,
+    TddRun,
     ValidatedIntake,
     Validation,
     ValidationProfileKind,
@@ -1863,8 +1866,97 @@ class Workflow:
         return ProfileCheckResult(category="unauthorized_changes", mandatory=True, result=result,
                                   artifact_references=[artifact])
 
+    @staticmethod
+    def _tdd_artifact(task: AgentTask) -> str:
+        return f"{task.task_id}-tdd.json"
+
+    def _tdd_test_hashes(self, project: Project, task: AgentTask, ws: Workspace) -> dict[str, str]:
+        existing = {path: sha for path, sha in project.baseline.items() if matches(path, ws.config.test_paths)}
+        if any(project.inventory.get(path) != sha for path, sha in existing.items()):
+            raise FactoryError("An existing mandatory test was changed or removed")
+        paths = self._get(project, f"{task.task_id}-testing-paths.json", [])
+        if not paths:
+            raise FactoryError("TDD requires bound tests before validation")
+        hashes = {}
+        for path in sorted(set(paths)):
+            if path in existing or not matches(path, ws.config.test_paths) or not matches(path, task.allowed_paths):
+                raise FactoryError("TDD evidence references a test outside its approved new test scope")
+            if path not in project.inventory or digest(ws.read(path)) != project.inventory[path]:
+                raise FactoryError("The bound test changed or was removed before validation")
+            hashes[path] = project.inventory[path]
+        return hashes
+
+    def _tdd_exception_scope(self, project: Project, task: AgentTask, tests: dict[str, str], reason: str) -> str:
+        return fingerprint({"scope": "tdd_exception", "project": project.id, "head": project.head,
+                            "task": task.model_dump(), "tests": tests, "reason": reason})
+
+    def tdd_exception_fingerprint(self, project_id: str, reason: str) -> str:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            if project.stage != "red" or not reason.strip():
+                raise FactoryError("Document a TDD exception at the red stage before implementation")
+            task = self._task_plan(project)[project.task_index]
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            self._assert_snapshot(project, ws)
+            return self._tdd_exception_scope(project, task, self._tdd_test_hashes(project, task, ws), reason)
+
+    def approve_tdd_exception(self, project_id: str, approval: TddException) -> None:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            if project.stage != "red" or project.gate is not None or project.status not in {"ready", "blocked"}:
+                raise FactoryError("TDD exception approval is available at the red stage before implementation")
+            task = self._task_plan(project)[project.task_index]
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            self._assert_snapshot(project, ws)
+            tests = self._tdd_test_hashes(project, task, ws)
+            expected = self._tdd_exception_scope(project, task, tests, approval.reason)
+            if (
+                not approval.approved or approval.fingerprint != expected or not approval.reason.strip()
+                or not approval.actor.strip() or redact(approval.reason) != approval.reason
+                or redact(approval.actor) != approval.actor
+            ):
+                raise FactoryError("The documented TDD exception approval does not match this task and test fingerprint")
+            key = f"{task.task_id}-tdd-exception.json"
+            self.store.checkpoint(project, "tdd_exception_approved", {"task": task.task_id, "fingerprint": expected},
+                                  {key: approval.model_dump()})
+
+    def _tdd_cycle_for_validation(self, project: Project, task: AgentTask, ws: Workspace) -> TddCycle | None:
+        entry = self._get(project, self._tdd_artifact(task), None)
+        bound = self._get(project, f"{task.task_id}-testing-paths.json", None)
+        if entry is None and not (project.candidate and bound is not None):
+            return None
+        hashes = self._tdd_test_hashes(project, task, ws)
+        if entry is not None:
+            cycle = TddCycle.model_validate(entry)
+            if cycle.test_hashes != hashes:
+                raise FactoryError("The test passed to implementation differs from the approved red test binding")
+            return cycle
+        earlier = self._get(project, f"{task.task_id}-red.json", [])
+        receipts = [Validation.model_validate(item) for item in earlier]
+        previous = self._get(project, f"_{task.task_id}-red-revision.json", None)
+        baseline = fingerprint({"head": project.head, "inventory": project.baseline | hashes})
+        exits = {tuple(spec.argv): spec.red_exit_code for spec in ws.config.commands.values()}
+        if previous != baseline or not expected_test_failure(receipts, exits, hashes.keys()):
+            raise FactoryError("Passing validation requires recorded red evidence or an approved red exception")
+        return TddCycle(test_hashes=hashes, red=TddRun(revision=baseline, runs=receipts))
+
+    def _record_tdd_green(
+        self, task: AgentTask, cycle: TddCycle | None, run: TddRun
+    ) -> dict[str, Any] | None:
+        if cycle is None:
+            return None
+        first = cycle.green or run
+        value = cycle.model_copy(update={"green": first, "refactor": run, "refactored": run.revision != first.revision})
+        return {
+            self._tdd_artifact(task): value.model_dump(),
+            f"{task.task_id}-tdd-{run.revision}.json": value.model_dump(),
+        }
+
     def _validate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         red = project.stage == "red"
+        red_hashes = self._tdd_test_hashes(project, task, ws) if red else {}
+        tdd = None if red else self._tdd_cycle_for_validation(project, task, ws)
         results: list[Validation] = []
         selected = None if red else self._profile_for(project)
         if selected and not self._profile_operator_review(project, task, ws):
@@ -1920,22 +2012,33 @@ class Workflow:
             project, "validation_recorded", {"task": task.task_id, "revision": revision}, record
         )
         if red:
-            test_paths = self.store.artifact(project.id, f"{task.task_id}-testing-paths.json")
-            if not all(
-                not item.timed_out
-                and item.exit_code == profiles[tuple(item.command)].red_exit_code
-                and any(f"FAILED {path}::" in item.stdout for path in test_paths)
-                for item in results
-            ):
-                raise FactoryError(
-                    "Required red evidence must show an assertion failure in a new test"
-                )
-            self._move(project, "validation" if project.test_replay else "coding")
+            exits = {command: spec.red_exit_code for command, spec in profiles.items()}
+            exception = None
+            if not expected_test_failure(results, exits, red_hashes.keys()):
+                approved = self._get(project, f"{task.task_id}-tdd-exception.json", None)
+                if approved and results and all(run.passed for run in results):
+                    candidate = TddException.model_validate(approved)
+                    if candidate.approved and candidate.fingerprint == self._tdd_exception_scope(
+                        project, task, red_hashes, candidate.reason
+                    ):
+                        exception = candidate
+                if exception is None:
+                    raise FactoryError("Required red evidence must show an assertion failure in a new test")
+            cycle = TddCycle(test_hashes=red_hashes, red=TddRun(revision=revision, runs=results),
+                             exception=exception)
+            self._move(project, "validation" if project.test_replay else "coding", {
+                self._tdd_artifact(task): cycle.model_dump(),
+                f"{task.task_id}-tdd-{revision}.json": cycle.model_dump(),
+            })
             return
         if not integrity_ok or any(check.mandatory and not check.result.passed for check in checks):
             self._repair_validation(project, task)
         elif project.candidate or all(item.passed for item in results):
-            self._move(project, "review")
+            if tdd is not None and results and all(item.passed for item in results):
+                tdd_artifacts = self._record_tdd_green(task, tdd, TddRun(revision=revision, runs=results))
+                self._move(project, "review", tdd_artifacts)
+            else:
+                self._move(project, "review")
         else:
             self._repair_validation(project, task)
 
@@ -2286,6 +2389,12 @@ class Workflow:
         validation = self._current_validation(project, task)
         if not validation or not all(run.passed for run in validation):
             raise FactoryError("Candidate revision has no passing mandatory checks")
+        tdd = self._get(project, self._tdd_artifact(task), None)
+        if tdd is not None:
+            cycle = TddCycle.model_validate(tdd)
+            if (cycle.green is None or cycle.refactor is None or cycle.refactor.revision != self._revision(project)
+                    or any(project.inventory.get(path) != sha for path, sha in cycle.test_hashes.items())):
+                raise FactoryError("Candidate revision lacks matching TDD regression evidence")
         self._require_evidence_revision(project, task, "review")
         review = Review.model_validate(self.store.artifact(project.id, f"{task.task_id}-review.json"))
         if blocked(review):
@@ -2312,6 +2421,9 @@ class Workflow:
             "final": evaluations["final_evaluator"],
             "evaluation": [evaluations[role] for role in EVALUATORS[:-1]],
         }
+        tdd = self._get(project, self._tdd_artifact(task), None)
+        if tdd is not None:
+            value["tdd"] = tdd
         supplemental = self._get(project, f"{task.task_id}-operator-verification.json", None)
         if supplemental and supplemental.get("candidate_inventory") == project.inventory:
             value["operator_verification"] = supplemental

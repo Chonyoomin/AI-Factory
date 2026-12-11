@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import BinaryIO, get_args
 
@@ -218,3 +219,57 @@ def run_validation_profile(
         records.append(ProfileCheckResult(category=category, mandatory=spec.mandatory, result=result,
                                           artifact_references=[artifact]))
     return records
+
+
+def _pytest_failure_details(lines: list[str], case: str, *, single: bool) -> list[str]:
+    if single:
+        return [line[1:].strip() for line in lines if line.startswith("E ")] + [
+            line for line in lines if line.startswith(("AssertionError:", "Failed:"))
+        ]
+    sections: list[list[str]] = []
+    current: list[str] | None = None
+    for line in lines:
+        heading = re.fullmatch(r"_{3,} (.+?) _{3,}", line)
+        if heading:
+            name = heading[1]
+            current = [] if name == case or name.endswith("." + case) else None
+            if current is not None:
+                sections.append(current)
+        elif line.startswith("==="):
+            current = None
+        elif current is not None and line.startswith("E "):
+            current.append(line[1:].strip())
+    return sections[0] if len(sections) == 1 else []
+
+
+def expected_test_failure(
+    runs: list[Validation], exit_codes: Mapping[tuple[str, ...], int | None], test_paths: Collection[str]
+) -> bool:
+    if not runs or not test_paths:
+        return False
+    for run in runs:
+        if run.timed_out or run.exit_code != exit_codes.get(tuple(run.command)):
+            return False
+        lines = run.stdout.splitlines()
+        failed = [line.removeprefix("FAILED ") for line in lines if line.startswith("FAILED ")]
+        if not failed or any(line.startswith("ERROR ") for line in lines):
+            return False
+        expected = ("AssertionError", "Failed:", "assert ")
+        for item in failed:
+            node, _, detail = item.partition(" - ")
+            if not any(node.startswith(path + "::") for path in test_paths):
+                return False
+            detail = detail.strip()
+            if detail.startswith(expected):
+                continue
+            prefix = detail.removesuffix("...")
+            if detail and (prefix == detail or len(prefix) < 3
+                           or not any(marker.startswith(prefix) for marker in expected)):
+                return False
+            diagnostics = _pytest_failure_details(lines, node.rsplit("::", 1)[-1], single=len(failed) == 1)
+            if not any(diagnostic.startswith(expected) for diagnostic in diagnostics):
+                return False
+            if any(re.match(r"(?:[A-Za-z_][\w.]*(?:Error|Exception)|Exception):", diagnostic)
+                   and not diagnostic.startswith(expected) for diagnostic in diagnostics):
+                return False
+    return True

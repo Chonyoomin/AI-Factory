@@ -317,6 +317,27 @@ class ProfileValidation(Contract):
     checks: list[ProfileCheckResult]
 
 
+class TddException(Contract):
+    actor: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=1600)
+    approved: bool
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TddRun(Contract):
+    revision: Text
+    runs: list[Validation] = Field(min_length=1)
+
+
+class TddCycle(Contract):
+    test_hashes: dict[str, str]
+    red: TddRun
+    exception: TddException | None = None
+    green: TddRun | None = None
+    refactor: TddRun | None = None
+    refactored: bool = False
+
+
 class Approval(Contract):
     gate: Literal["prd", "plan", "checkpoint"]
     fingerprint: Text
