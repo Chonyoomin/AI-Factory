@@ -2285,12 +2285,46 @@ class Workflow:
             return
         self._move(project, "evaluation")
 
+    def _evaluator_receipt_key(self, task: AgentTask, role: str) -> str:
+        return f"_{task.task_id}-{role}-receipt.json"
+
+    def _evaluator_receipt_required(self, project: Project, task: AgentTask) -> bool:
+        return self._get(project, f"_{task.task_id}-evaluator-receipts.json", None) == self._revision(project)
+
+    def _evaluator_receipt_value(
+        self, project: Project, task: AgentTask, role: str, verdict: dict[str, Any]
+    ) -> dict[str, Any]:
+        evidence = {}
+        for phase in ("red", "validation", "review"):
+            key = f"{task.task_id}-{phase}.json"
+            value = self._get(project, key, None)
+            if value is not None:
+                evidence[key] = fingerprint(value)
+        return {
+            "role": role,
+            "task_id": task.task_id,
+            "revision": self._revision(project),
+            "verdict": verdict,
+            "evidence": evidence,
+        }
+
+    def evaluator_receipt(self, project: Project, task: AgentTask, role: str) -> dict[str, Any]:
+        if role not in EVALUATORS:
+            raise FactoryError("Only an independent evaluator can be attributed to an evaluation receipt")
+        receipt = self.store.artifact(project.id, self._evaluator_receipt_key(task, role))
+        verdict = self.store.artifact(project.id, f"{task.task_id}-{role}.json")
+        if receipt != self._evaluator_receipt_value(project, task, role, verdict):
+            raise FactoryError(f"Candidate {role} receipt does not match the current revision or evidence")
+        return receipt
+
     async def _evaluate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         role = EVALUATORS[project.eval_index]
         if project.candidate:
             self._require_green_review(project, task)
             for completed_role in EVALUATORS[: project.eval_index]:
                 self._require_evidence_revision(project, task, completed_role)
+                if self._evaluator_receipt_required(project, task):
+                    self.evaluator_receipt(project, task, completed_role)
             if project.eval_index == 0:
                 for supporting_role in ("integrator", "documentation"):
                     if not await self._candidate_support(project, task, ws, supporting_role):
@@ -2363,6 +2397,11 @@ class Workflow:
             return
         evaluation = Evaluation.model_validate(result.payload)
         record = self._revision_verdict(project, task, role, result.payload)
+        if project.eval_index == 0 or self._evaluator_receipt_required(project, task):
+            record[f"_{task.task_id}-evaluator-receipts.json"] = self._revision(project)
+            record[self._evaluator_receipt_key(task, role)] = self._evaluator_receipt_value(
+                project, task, role, result.payload
+            )
         self.store.checkpoint(project, "evaluated", {"role": role, "task": task.task_id}, record)
         self._require_passing_evaluation(task, role, evaluation)
         if role == "final_evaluator":
@@ -2421,6 +2460,10 @@ class Workflow:
             "final": evaluations["final_evaluator"],
             "evaluation": [evaluations[role] for role in EVALUATORS[:-1]],
         }
+        if self._evaluator_receipt_required(project, task):
+            value["evaluator_receipts"] = {
+                role: self.evaluator_receipt(project, task, role) for role in EVALUATORS
+            }
         tdd = self._get(project, self._tdd_artifact(task), None)
         if tdd is not None:
             value["tdd"] = tdd
