@@ -2317,6 +2317,111 @@ class Workflow:
             raise FactoryError(f"Candidate {role} receipt does not match the current revision or evidence")
         return receipt
 
+    def execution_audit(self, project: Project, task: AgentTask) -> dict[str, Any]:
+        """Inspect a task's recorded execution without changing run state."""
+        records = self.store.records(project.id)
+        start = max((entry.sequence for entry in records if entry.kind in {"stage", "task_transition"}
+                     and entry.data.get("stage") == "testing"
+                     and entry.data.get("task_index") == project.task_index), default=0)
+        events = [entry for entry in records if entry.sequence >= start
+                  and entry.data.get("task") in {None, task.task_id}]
+        findings = []
+        evidence = []
+
+        def event_ref(entry):
+            return f"audit:{entry.sequence}:{entry.kind}"
+
+        def issue(category, summary, *references):
+            findings.append({"category": category, "summary": summary, "evidence": list(references)})
+
+        edits = [entry for entry in events if entry.kind == "file_edit" and entry.data.get("task") == task.task_id]
+        checks = [entry for entry in events if entry.kind == "validation" and entry.data.get("task") == task.task_id]
+        red = [entry for entry in checks if entry.data.get("phase") == "red"
+               and entry.data.get("result", {}).get("exit_code") == 1
+               and not entry.data["result"].get("timed_out")]
+        tracked_tests = [entry for entry in edits if entry.data.get("agent") == "tester"]
+        source = [entry for entry in edits if entry.data.get("agent") in {"coder", "debugger"}]
+        red_key = f"{task.task_id}-red.json"
+        tdd_key = self._tdd_artifact(task)
+        tdd = self._get(project, tdd_key, None)
+        exception = TddCycle.model_validate(tdd).exception if tdd else None
+        if not red and exception is None:
+            issue("evidence", "No recorded test-first failure or TDD exception is available", f"missing:{red_key}")
+        elif red:
+            evidence.append(event_ref(red[0]))
+            if not any(entry.sequence < red[0].sequence for entry in tracked_tests):
+                issue("workflow", "The recorded failing run has no preceding test edit", event_ref(red[0]))
+            for entry in source:
+                if entry.sequence < red[0].sequence:
+                    issue("workflow", "Source changed before the failing run", event_ref(entry), event_ref(red[0]))
+            for entry in tracked_tests:
+                if any(check.sequence < entry.sequence for check in checks if check.data.get("phase") == "validation"):
+                    issue("workflow", "Tests changed after a recorded mandatory run", event_ref(entry))
+        else:
+            evidence.append(tdd_key)
+
+        for entry in events:
+            data = entry.data
+            if entry.kind == "tool":
+                if not start and data.get("task") != task.task_id:
+                    continue
+                spec = self.settings.agents.agents.get(data.get("agent"))
+                if spec is None or data.get("tool") not in spec.tools:
+                    issue("permissions", "Recorded tool use is outside the assigned role", event_ref(entry))
+            if entry.kind == "caveman_invocation" and data.get("task") == task.task_id:
+                pin = self.settings.skills.skills.get("caveman")
+                if (pin is None or data.get("pin") != pin.revision or data.get("agent") not in {"coder", "debugger"}
+                        or (not data.get("applied") and not data.get("reason"))):
+                    issue("skill", "Caveman invocation disagrees with its registered role, pin or disposition", event_ref(entry))
+
+        for role in {entry.data["agent"] for entry in source}:
+            invocations = [entry for entry in events if entry.kind == "agent" and entry.data.get("agent") == role
+                           and entry.data.get("task") == task.task_id]
+            if invocations and not any(entry.kind == "caveman_invocation" and entry.data.get("agent") == role
+                                       and entry.data.get("task") == task.task_id for entry in events):
+                issue("skill", "Source-producing agent has no recorded Caveman disposition",
+                      event_ref(invocations[0]), "missing:caveman_invocation")
+
+        validation_key = f"{task.task_id}-validation.json"
+        current = self._get(project, validation_key, [])
+        mandatory = [Validation.model_validate(value) for value in current]
+        if not mandatory:
+            issue("evidence", "Mandatory validation evidence is missing", f"missing:{validation_key}")
+        elif (not all(run.passed for run in mandatory)
+              or any(command not in [run.command for run in mandatory] for command in task.validation_commands)):
+            issue("validation", "A mandatory check failed or an approved command is missing", validation_key)
+        else:
+            evidence.append(validation_key)
+        if project.candidate:
+            for phase in ("validation", "review"):
+                key = f"_{task.task_id}-{phase}-revision.json"
+                if self._get(project, key, None) != self._revision(project):
+                    issue("evidence", f"Recorded {phase} does not identify the current revision", key)
+
+        limit = min(task.retry_limit, self.settings.router.routing.max_retries)
+        if project.repairs > limit:
+            issue("retry", "The task exceeded its approved repair limit", "project.repairs")
+        for gate in ("prd", "plan"):
+            key = f"approval-{gate}.json"
+            approval = self._get(project, key, None)
+            recorded = next((entry for entry in reversed(records) if entry.kind == "approval"
+                             and entry.data.get("gate") == gate), None)
+            if (not approval or not approval.get("approved") or not approval.get("actor")
+                    or not approval.get("fingerprint") or recorded is None
+                    or any(recorded.data.get(field) != approval[field] for field in ("approved", "actor", "fingerprint"))):
+                issue("approvals", f"The current {gate} approval is missing or disagrees with the audit log",
+                      key, event_ref(recorded) if recorded else "missing:approval")
+            else:
+                evidence.append(event_ref(recorded))
+
+        if self.store.spent(project.id) > project.budget_microusd:
+            issue("budget", "Recorded spend exceeds the approved project budget", "project.budget_microusd", "ledger:spend")
+        if project.subscription_mode and sum(self.store.subscription_calls(project.id).values()) > project.subscription_call_limit:
+            issue("budget", "Recorded subscription calls exceed the approved ceiling",
+                  "project.subscription_call_limit", "ledger:subscription_calls")
+        return {"task_id": task.task_id, "revision": self._revision(project), "passed": not findings,
+                "findings": findings, "evidence": evidence}
+
     async def _evaluate(self, project: Project, task: AgentTask, ws: Workspace) -> None:
         role = EVALUATORS[project.eval_index]
         if project.candidate:
@@ -2334,6 +2439,9 @@ class Workflow:
             "Evaluate readiness before the human checkpoint. Checkpoint approval is expected "
             "only after evaluation. Identify actual gaps and report verified requirement IDs."
         )
+        if role == "execution_evaluator" and project.candidate and isinstance(self.store, Store):
+            audit = self.execution_audit(project, task)
+            objective += " Recorded execution audit: " + encode(audit)
         task_key = task.task_id
         supplemental = self._get(project, f"{task_key}-operator-verification.json", None)
         if supplemental and supplemental.get("candidate_inventory") == project.inventory:
