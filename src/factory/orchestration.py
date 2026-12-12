@@ -33,6 +33,7 @@ from factory.schemas import (
     IntakeRevision,
     IntakeSource,
     IntakeValidation,
+    Issue,
     Intent,
     IssueScenario,
     MemoryQuery,
@@ -552,6 +553,10 @@ class Workflow:
         detached: bool = False,
         recovery: RecoveryRoute | None = None,
     ) -> AgentResult | None:
+        if task and role in {"tester", "coder", "debugger", "regression_evaluator"}:
+            tasks = self._get(project, "ISSUE_TASK_TRACE.json", {}).get("tasks", {})
+            if tasks.get(task.task_id, {}).get("refactor_issue"):
+                objective += " Approved refactor provenance: " + encode(tasks[task.task_id])
         spec = self.settings.agents.agents[role]
         if spec.output not in OUTPUTS:
             raise FactoryError("Agent output contract is unavailable")
@@ -1445,6 +1450,159 @@ class Workflow:
         paths = {"tester": "testing", "coder": "coding", "debugger": "debugging"}
         expected = f"{task}-{paths[role]}-paths.json" if role in paths else f"{task}-{role}.json"
         return [name for name in names if name == expected]
+
+    def propose_refactor_issue(
+        self, project_id: str, assessment_key: str, index: int, *, requirement_ids: list[str],
+        allowed_paths: list[str], dependencies: list[str], acceptance_criteria: list[str],
+    ) -> dict[str, Any]:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            if not project.candidate:
+                raise FactoryError("Refactor issues require a registered candidate")
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            self._assert_snapshot(project, ws)
+            assessment = self.store.artifact(project.id, assessment_key)
+            if not assessment_key.endswith("-architecture-assessment.json") or assessment.get("commit") != project.head:
+                raise FactoryError("The finding must come from the current architecture checkpoint")
+            decisions = assessment.get("assessment", {}).get("decisions", [])
+            if not 0 <= index < len(decisions) or not allowed_paths or not acceptance_criteria:
+                raise FactoryError("A recorded architecture finding, exact scope and acceptance criteria are required")
+            profile = self._profile_for(project)
+            protected = []
+            for path in allowed_paths:
+                if path.endswith("/"):
+                    raise FactoryError("Refactoring issues require exact paths")
+                ws.path(path)
+                if protected_profile_path(path) or (profile and matches(path, profile[1].protected_paths)):
+                    protected.append(path)
+                else:
+                    ws.validate_scope(path)
+            issue_id = "RF-" + fingerprint([assessment_key, index, project.head])[:12]
+            issue = Issue(id=issue_id, title=decisions[index], requirement_ids=requirement_ids,
+                          dependencies=dependencies, acceptance_criteria=acceptance_criteria)
+            requirements = self._get(project, "REQUIREMENTS.json", None)
+            if requirements is not None and not set(issue.requirement_ids).issubset({item["id"] for item in requirements}):
+                raise FactoryError("Refactor requirements must come from the approved baseline")
+            record = {"issue": issue.model_dump(), "assessment": assessment_key, "finding_index": index,
+                      "finding": decisions[index], "assessment_hash": fingerprint(assessment),
+                      "revision": self._revision(project), "head": project.head,
+                      "allowed_paths": allowed_paths, "dependencies": dependencies,
+                      "acceptance_criteria": acceptance_criteria, "protected_paths": protected,
+                      "evidence": list(dict.fromkeys([assessment_key, *assessment.get("evidence", [])]))}
+            key = f"{issue_id}-refactor-issue.json"
+            prior = self._get(project, key, None)
+            receipt = {**record, "artifact": key, "fingerprint": fingerprint(record), "status": "pending_operator_review"}
+            if prior and prior != receipt:
+                raise FactoryError("An existing architecture finding cannot be re-scoped in place")
+            if prior is None:
+                self.store.checkpoint(project, "refactor_issue_proposed", {"issue": issue_id}, {key: receipt})
+            return receipt
+
+    def _refactor_issue(self, project: Project, key: str) -> dict[str, Any]:
+        value = self.store.artifact(project.id, key)
+        payload = {name: item for name, item in value.items() if name not in {"artifact", "fingerprint", "status"}}
+        if (value.get("artifact") != key or not key.endswith("-refactor-issue.json")
+                or value.get("revision") != self._revision(project) or value.get("fingerprint") != fingerprint(payload)
+                or value.get("assessment_hash") != fingerprint(self.store.artifact(project.id, value["assessment"]))):
+            raise FactoryError("Refactor issue or finding is stale")
+        return value
+
+    def approve_refactor_issue(self, project_id: str, key: str, approval: Approval) -> None:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            issue = self._refactor_issue(project, key)
+            if issue["protected_paths"]:
+                raise FactoryError("Protected refactoring paths require separate operator review")
+            if (approval.gate != "plan" or not approval.approved or not approval.actor.strip()
+                    or approval.fingerprint != issue["fingerprint"]):
+                raise FactoryError("Refactor approval fingerprint does not match the issue")
+            self.store.checkpoint(project, "refactor_issue_approved", {"issue": key, "actor": approval.actor},
+                                  {f"{key}-approval": approval.model_dump()})
+
+    async def plan_refactor_issue(self, project_id: str, key: str) -> dict[str, Any]:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            issue = self._refactor_issue(project, key)
+            approved = self._get(project, f"{key}-approval", None)
+            if not approved or not approved["approved"] or approved["fingerprint"] != issue["fingerprint"]:
+                raise FactoryError("Refactor issue approval is required before dispatch")
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            self._assert_snapshot(project, ws)
+            existing = self._task_plan(project)
+            completed = {task.task_id for task in existing[:project.task_index]}
+            if not set(issue["dependencies"]).issubset(completed):
+                raise FactoryError("Refactor issue dependencies must be completed checkpoints")
+            result = await self._invoke(project, ws, "planner",
+                "Sequence the approved refactor issue into bounded tasks. Preserve all approved criteria and use "
+                "only exact approved paths. Use internal task IDs for ordering; the workflow attaches the issue dependencies. "
+                f"Approved refactor issue: {encode(issue)}",
+                {"workspace": sorted(project.inventory), "requirements": issue["issue"],
+                 "commands": {name: spec.argv for name, spec in ws.config.commands.items()}}, detached=True)
+            if result is None or result.question or result.changes:
+                raise FactoryError("Refactor planning must return a proposal without edits or questions")
+            self._assert_snapshot(project, ws)
+            tasks = Plan.model_validate(result.payload).ordered()
+            occupied = {task.task_id for task in existing}
+            required = set(issue["issue"]["requirement_ids"])
+            path_scope = set(issue["allowed_paths"])
+            if (any(task.task_id in occupied or not set(task.allowed_paths).issubset(path_scope) for task in tasks)
+                    or set().union(*(set(task.requirement_ids) for task in tasks)) != required
+                    or not set(issue["acceptance_criteria"]).issubset(set().union(*(set(task.acceptance_criteria) for task in tasks)))):
+                raise FactoryError("Planner proposed work outside the approved refactor issue")
+            for task in tasks:
+                validate_task(task, ws)
+                if not task.dependencies:
+                    task.dependencies = list(dict.fromkeys([*issue["dependencies"], *([existing[-1].task_id] if existing else [])]))
+            bundle = {"issue": key, "issue_fingerprint": issue["fingerprint"], "revision": self._revision(project),
+                      "tasks": [task.model_dump() for task in tasks]}
+            proposal = f"{key}-plan-{fingerprint(bundle)[:16]}"
+            value = {**bundle, "artifact": proposal, "fingerprint": fingerprint(bundle)}
+            self.store.checkpoint(project, "refactor_plan_proposed", {"issue": key}, {proposal: value})
+            return value
+
+    def approve_refactor_plan(self, project_id: str, key: str, approval: Approval) -> None:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            if (project.gate or project.stage not in {"testing", "checkpoint"}
+                    or project.status not in {"ready", "complete"} or project.inventory != project.baseline):
+                raise FactoryError("Refactor plans can only be adopted between tasks")
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            self._assert_snapshot(project, ws)
+            value = self.store.artifact(project.id, key)
+            if (value.get("artifact") != key or approval.gate != "plan" or not approval.approved
+                    or not approval.actor.strip() or value.get("revision") != self._revision(project)
+                    or approval.fingerprint != value.get("fingerprint")
+                    or fingerprint({k: v for k, v in value.items() if k not in {"artifact", "fingerprint"}}) != approval.fingerprint):
+                raise FactoryError("Refactor plan approval fingerprint is stale")
+            issue = self._refactor_issue(project, value["issue"])
+            if issue["fingerprint"] != value["issue_fingerprint"] or issue["protected_paths"]:
+                raise FactoryError("The refactor plan no longer matches its approved issue")
+            existing = self._task_plan(project)
+            plan = Plan.model_validate({"tasks": [*existing, *value["tasks"]]})
+            if [task.task_id for task in plan.ordered()[:len(existing)]] != [task.task_id for task in existing]:
+                raise FactoryError("A refactor plan cannot reorder the approved work")
+            trace = self._get(project, "ISSUE_TASK_TRACE.json", {"requirements": {}, "tasks": {}})
+            for task in value["tasks"]:
+                trace["tasks"][task["task_id"]] = {"refactor_issue": issue["artifact"], "refactor_plan": key,
+                                                    "source_evidence": issue["evidence"], "requirement_ids": task["requirement_ids"],
+                                                    "issue_ids": [issue["issue"]["id"]],
+                                                    "approved_scope": task["allowed_paths"]}
+            plan = Plan(tasks=plan.ordered())
+            record = Approval(gate="plan", approved=True, actor=approval.actor,
+                              fingerprint=fingerprint(self._plan_fingerprint(project, plan, trace)))
+            project.stage, project.status = "testing", "ready"
+            tasks = [task.model_dump() for task in plan.tasks]
+            issues = self._get(project, "ISSUES.json", [])
+            if not any(item["id"] == issue["issue"]["id"] for item in issues):
+                issues.append(issue["issue"])
+            artifacts = {f"{key}-approval": approval.model_dump(), "approval-plan.json": record.model_dump(),
+                         "TASKS.json": tasks, "ISSUE_TASK_TRACE.json": trace, "ISSUES.json": issues}
+            if "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
+                artifacts["EXECUTION_TRACE.json"] = {"plan_trace": trace, "evaluator_roles": EVALUATORS,
+                                                     "task_order": [task["task_id"] for task in tasks]}
+            self.store.checkpoint(project, "refactor_plan_adopted", {"plan": key, "actor": approval.actor}, {
+                **artifacts,
+            })
 
     def _add_architecture_proposals(
         self, project: Project, evidence: dict[str, Any]
