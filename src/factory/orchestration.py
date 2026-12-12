@@ -1,3 +1,4 @@
+import ast
 import asyncio
 from collections.abc import Iterable
 from contextlib import ExitStack
@@ -58,6 +59,7 @@ from factory.schemas import (
     Validation,
     ValidationProfileKind,
 )
+from factory.skills import Skills
 from factory.security import Git, Workspace, assert_disjoint, digest, matches, validate_task
 
 EVALUATORS = (
@@ -1147,6 +1149,144 @@ class Workflow:
                 },
             )
 
+    def _architecture_cycles(self, project: Project, ws: Workspace, changed: set[str]) -> list[str]:
+        python_paths = {path for path in project.inventory if path.endswith(".py")
+                        and matches(path, ws.config.write_paths) and not matches(path, ws.config.test_paths)}
+        modules = {path.removesuffix(".py").replace("/", "."): path for path in python_paths}
+        short_names: dict[str, list[str]] = {}
+        for name in modules:
+            short_names.setdefault(name.rsplit(".", 1)[-1], []).append(name)
+        graph = {}
+        for name, path in sorted(modules.items()):
+            try:
+                tree = ast.parse(ws.read(path))
+            except SyntaxError:
+                continue
+            dependencies = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    dependencies.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    dependencies.add(node.module)
+                    dependencies.update(f"{node.module}.{alias.name}" for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level:
+                    package = name.split(".")[:-node.level]
+                    base = ".".join([*package, *([node.module] if node.module else [])])
+                    dependencies.add(base)
+                    dependencies.update(f"{base}.{alias.name}" for alias in node.names)
+            edges = set()
+            for dependency in dependencies:
+                exact = [item for item in modules if item == dependency or item.endswith("." + dependency)]
+                if len(exact) == 1:
+                    edges.add(exact[0])
+                elif "." not in dependency and len(short_names.get(dependency, [])) == 1:
+                    edges.add(short_names[dependency][0])
+            graph[name] = edges - {name}
+        cycles = set()
+        for name, path in modules.items():
+            if path not in changed:
+                continue
+            pending = list(graph.get(name, ()))
+            visited = set()
+            while pending:
+                target = pending.pop()
+                if target == name:
+                    cycles.add(path)
+                    break
+                if target not in visited:
+                    visited.add(target)
+                    pending.extend(graph.get(target, ()))
+        return sorted(cycles)
+
+    def _architecture_trigger_evidence(
+        self, project: Project, ws: Workspace, task: AgentTask, milestone: bool,
+    ) -> dict[str, list[str]]:
+        changed = {path for path, value in project.inventory.items() if value != project.baseline.get(path)
+                   and matches(path, ws.config.write_paths) and not matches(path, ws.config.test_paths)}
+        evidence = {}
+        if milestone:
+            key = f"{task.task_id}-checkpoint.json"
+            if not project.head or self._get(project, key, {}).get("commit") != project.head:
+                raise FactoryError("Architecture milestone requires the verified checkpoint")
+            evidence["milestone"] = [key, f"checkpoint:{project.head}"]
+        if len(changed) >= 3 and len({str(Path(path).parent) for path in changed}) >= 2:
+            evidence["major_change"] = sorted(changed)
+        if changed and (cycles := self._architecture_cycles(project, ws, changed)):
+            evidence["drift"] = [f"import-cycle:{path}" for path in cycles]
+        failed: dict[tuple[str, ...], list[str]] = {}
+        for entry in self.store.records(project.id):
+            if entry.kind == "validation" and entry.data.get("task") == task.task_id and entry.data.get("phase") == "validation":
+                result = entry.data.get("result", {})
+                if result.get("exit_code") == 1 and not result.get("timed_out") and result.get("command"):
+                    failed.setdefault(tuple(result["command"]), []).append(f"audit:{entry.sequence}:validation")
+        repeated = sorted({link for group in failed.values() if len(group) >= 2 for link in group})
+        if repeated:
+            evidence["repeated_failure"] = repeated
+        return evidence
+
+    async def architecture_maintenance(
+        self, project_id: str, task: AgentTask, *, actor: str, reason: str,
+    ) -> dict[str, Any]:
+        if not actor.strip() or not reason.strip():
+            raise FactoryError("Architecture maintenance requires an operator identity and reason")
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                authorization = {"actor": actor.strip(), "reason": reason.strip(), "task": task.task_id,
+                                 "revision": self._revision(project)}
+                key = f"_{task.task_id}-architecture-maintenance-{fingerprint(authorization)}.json"
+                self.store.checkpoint(project, "architecture_maintenance_authorized", authorization, {key: authorization})
+                return await self._assess_architecture(project, ws, task, {"maintenance": [key]})
+
+    async def assess_architecture(
+        self, project: Project, ws: Workspace, task: AgentTask, *, milestone: bool = False,
+    ) -> dict[str, Any] | None:
+        evidence = self._architecture_trigger_evidence(project, ws, task, milestone)
+        if not evidence:
+            return None
+        return await self._assess_architecture(project, ws, task, evidence)
+
+    async def _assess_architecture(
+        self, project: Project, ws: Workspace, task: AgentTask, evidence: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        self._assert_snapshot(project, ws)
+        revision = self._revision(project)
+        key = f"{task.task_id}-architecture-triggers-{fingerprint([revision, evidence])}.json"
+        receipt = self._get(project, key, {"task_id": task.task_id, "revision": revision,
+                                         "triggers": sorted(evidence), "evidence": evidence, "outcomes": {}})
+        skill = "improve-codebase-architecture"
+        pin = self.settings.skills.skills.get(skill)
+        dimensions = ("module depth, interfaces, coupling, cohesion, dependency direction, duplication, cycles, "
+                      "testability, abstraction quality, and drift")
+        for role in ("architect", "reviewer"):
+            if role in receipt["outcomes"]:
+                continue
+            permissions = self.settings.agents.agents[role].tools
+            if (pin is None or skill not in Skills(self.settings).assigned(role)
+                    or {"apply_patch", "create_file", "execute_command", "store_artifact", "run_tests", "launch_application"}.intersection(permissions)):
+                raise FactoryError("Architecture assessment requires a pinned, read-only role")
+            before = max((item.sequence for item in self.store.records(project.id)), default=0)
+            result = await self._invoke(project, ws, role,
+                f"Perform a read-only structural assessment. Consider {dimensions}. Cite concrete evidence. "
+                f"Record recommendations for operator review. Trigger evidence: {encode(evidence)}",
+                {"requirements": {"task": task.task_id, "revision": revision, "triggers": evidence},
+                 "workspace": sorted(project.inventory), "changes": evidence}, task, detached=True)
+            if result is None or result.question or result.changes:
+                raise FactoryError("Architecture assessment must return observations without edits or questions")
+            self._assert_snapshot(project, ws)
+            invocation = next((item for item in self.store.records(project.id) if item.sequence > before
+                               and item.kind == "skill" and item.data.get("agent") == role
+                               and item.data.get("skill") == skill and item.data.get("revision") == pin.revision), None)
+            if invocation is None:
+                raise FactoryError("Architecture assessment lacks its pinned skill invocation")
+            receipt["outcomes"][role] = {"assessment": result.payload, "skill": skill, "pin": pin.revision,
+                                          "invocation": f"audit:{invocation.sequence}:skill"}
+            self.store.checkpoint(project, "architecture_trigger_assessed",
+                                  {"task": task.task_id, "role": role, "revision": revision}, {key: receipt})
+        return receipt
+
     async def _checkpoint_architecture(self, project: Project, ws: Workspace) -> None:
         tasks = self._task_plan(project)
         if not project.candidate or not 0 < project.task_index <= len(tasks):
@@ -1156,6 +1296,8 @@ class Workflow:
         commit = self.store.artifact(project.id, checkpoint_key)["commit"]
         if not commit or commit != project.head:
             raise FactoryError("Architecture assessment requires the current Git checkpoint")
+        if project.task_index == len(tasks) and "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
+            await self.assess_architecture(project, ws, task, milestone=True)
         assessment_key = f"{task.task_id}-architecture-assessment.json"
         previous = self._get(project, assessment_key, None)
         artifacts: dict[str, Any] = {}
@@ -1508,6 +1650,8 @@ class Workflow:
         validate_task(task, ws)
         self._claim_task(project, task)
         stage = project.stage
+        if project.candidate and isinstance(self.store, Store) and stage in {"debugging", "review"}:
+            await self.assess_architecture(project, ws, task)
         if stage in TEST_STAGES:
             await self._mutate(project, task, ws)
         elif stage in {"red", "validation"}:
