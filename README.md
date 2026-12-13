@@ -1,79 +1,102 @@
-# AI Software Factory bootstrap
+# AI Factory
 
-Bootstrap v0.1 is a supervised Python CLI for turning an approved PRD into scoped tasks, then recording test, review, evaluation and approval evidence before committing changes to a registered Git workspace.
+## What it is
 
-Maintained by [@Chonyoomin](https://github.com/Chonyoomin).
+AI Factory is a supervised software generator for Git projects. It turns a product idea or a product requirements document (PRD) into an ordered task plan, then uses specialized AI agents to write tests, implement changes, and review the results. You approve the requirements, the plan, and each Git checkpoint. The CLI records decisions, test results, and reviewer findings in SQLite so you can inspect or resume a run.
 
-- [Environment verification](docs/environment.md)
-- [Bootstrap evaluation and handoff readiness](docs/readiness.md)
+## Where to use it
 
-## Install
+Use AI Factory from your development machine against a separate Git repository. It is suited to starting a small Python project from a specification or making scoped changes to an existing project where you want test evidence before each commit. The supplied Docker runner is set up for Python CLI projects and pytest. For other stacks, prepare a trusted runner image and configure the allowed commands and file paths in [the workspace policy](configs/security.yaml).
 
-Use Python 3.12 or later, Git and a Linux Docker daemon. Run these commands from the repository root in an activated virtual environment.
+## How to use it
+
+### 1. Set up the Factory
+
+Install Python 3.12 or later, Git, and Docker with a Linux engine. From the Factory checkout, create and activate a virtual environment, then run the following commands.
 
 ```sh
 python -m pip install -e ".[dev]"
 docker build -t ai-factory-runner:0.1 docker
 factory init
-factory doctor --benchmark-local
 ```
 
-Set the model IDs and supported context lengths in the shell using the variable names in [.env.example](.env.example). For LM Studio, load the configured local model and serve its OpenAI-compatible API on `http://127.0.0.1:1234/v1`. The configured model must support JSON Schema output. The benchmark probes local discovery, structured generation, timing, and model metadata when LM Studio supplies it.
-
-Claude uses the Anthropic Messages API. Codex uses a compatible Codex model through the OpenAI Responses API. Set their API credentials independently. Configure their published token prices in [MODELS.md](MODELS.md) in microdollars per token, rounding fractional rates up. A commercial model can run only for a project registered with `--external-models` and a sufficient `--budget-microusd`. You can change an agent’s model alias in the registry. Start another CLI invocation for the new mapping to take effect.
-
-The provider calls use structured outputs and the factory mediates tool requests. Provider-native tools are disabled. Enable optional reasoning controls only after confirming your configured model supports them. The default reasoning setting reports unsupported effort controls and still enforces the token limits in [ROUTER.md](ROUTER.md).
-
-## Use existing subscriptions
-
-Sign in to the official Codex and Claude Code CLIs on the machine running the factory. The `--subscriptions` profile routes supervisory roles through those CLIs and keeps coding on local Qwen. For Ollama, set `LOCAL_MODEL_ENDPOINT` to `http://127.0.0.1:11434/v1` and set `LOCAL_MODEL_REASONING` to `ollama_disabled` if your model supports disabling thinking.
+Start a local model server that supports structured JSON output and set `LOCAL_MODEL_ENDPOINT`, `LOCAL_MODEL_ID`, and `LOCAL_CONTEXT_TOKENS` in your shell. The default configuration uses local Qwen for coding and testing. This walkthrough uses Claude Code and Codex sign-ins for the roles assigned to those providers. Usage-billed API fallback is disabled in subscription mode. See [environment variables](.env.example) and the [model registry](MODELS.md) for configuration, including the usage-billed API option.
 
 ```sh
 codex login
 claude auth login --claudeai
-factory --subscriptions doctor --benchmark-subscriptions
-factory --subscriptions project create demo --workspace PATH --prd PATH_TO_SPEC --external-models --subscription-call-limit CALL_LIMIT
+factory --subscriptions doctor --benchmark-local --benchmark-subscriptions
+```
+
+### 2. Register a project and approve the plan
+
+Use a clean Git checkout outside the Factory checkout and its state directory. Work on a dedicated branch. Replace `../demo` and `../demo-spec.md` with your project and PRD paths. PRDs can be Markdown, plain text, or PDF. To start from an idea, use `--prompt "Describe what to build"` in place of `--prd ../demo-spec.md`. Set the subscription call limit for your run.
+
+```sh
+factory --subscriptions project create demo --workspace ../demo --prd ../demo-spec.md --external-models --subscription-call-limit 100
 factory --subscriptions plan demo
+factory --subscriptions artifact demo PRD_VALIDATION.json
+factory --subscriptions status demo
+factory --subscriptions approve demo --gate prd --fingerprint PRD_FINGERPRINT --actor "Your Name"
+factory --subscriptions plan demo
+factory --subscriptions artifact demo TASKS.json
+factory --subscriptions status demo
+factory --subscriptions approve demo --gate plan --fingerprint PLAN_FINGERPRINT --actor "Your Name"
 ```
 
-The doctor command checks both sign-ins and sends one synthetic prompt per active subscription adapter. Add `--subscriptions` when resuming or handing off a project created with this profile. The project allowance counts CLI invocations, including failed attempts. The providers enforce account limits. The factory supplies no API keys to these CLI processes and disables usage-billed API fallback in subscription mode.
+Use the `pending_fingerprint` from `status` for the active approval gate. If an agent asks a question, use `factory --subscriptions answer demo "Your answer"`, then rerun `plan` or `run`.
 
-Each CLI starts in an empty temporary directory with its local command, file, and network tools restricted. Review, workspace changes, Git checkpoints, and human approvals remain controlled by the factory. Claude Code accepts an output-token setting. Codex CLI reports generated usage after the turn and the factory discards responses over the configured output limit.
-
-## Run a project
-
-Register a clean Git workspace outside this repository and its runtime state. Use a dedicated branch and keep it available to the same operator while a project runs. Exact command vectors and permitted source and test scopes are defined in [configs/security.yaml](configs/security.yaml). The supplied image supports a small Python CLI and its pytest tests. Configure the allowlist and prepare a trusted image before registering a project with additional dependencies.
+### 3. Run tasks and approve checkpoints
 
 ```sh
-factory project create demo --workspace PATH --prd PATH_TO_SPEC --external-models --budget-microusd BUDGET
-factory plan demo
-factory artifact demo PRD_VALIDATION.json
-factory status demo
-factory approve demo --gate prd --fingerprint FINGERPRINT --actor NAME
-factory plan demo
-factory artifact demo TASKS.json
-factory approve demo --gate plan --fingerprint FINGERPRINT --actor NAME
-factory run demo
-factory report demo
-factory approve demo --gate checkpoint --fingerprint FINGERPRINT --actor NAME
-factory run demo
+factory --subscriptions run demo
+factory --subscriptions report demo
+factory --subscriptions status demo
+factory --subscriptions approve demo --gate checkpoint --fingerprint CHECKPOINT_FINGERPRINT --actor "Your Name"
+factory --subscriptions run demo
 ```
 
-Use the active gate and fingerprint printed by `factory status`. Use `factory answer demo "ANSWER"` for a question checkpoint, then continue with `factory plan demo` or `factory run demo`. The CLI can also register a workspace before a PRD is ready with `factory project register`, attach a PRD with `factory project attach`, or begin with `factory project create --prompt`. SQLite stores artifacts, usage accounting and progress. Use `--state PATH` or `FACTORY_STATE` to select another state directory. Run `factory --help` for the remaining operations.
+Repeat at each checkpoint until the project is complete. Use `factory --subscriptions pause demo` and `factory --subscriptions resume demo` to stop and pick up a run. Keep the same billing profile and state directory when resuming. Use `factory --help` to see all commands.
 
-Agent edits require an approved task and authorized paths. The runner uses bounded, disposable Docker containers with a read-only source snapshot and network disabled. Tester changes precede coding and a failed behavioral test must appear in the red run. The coder and debugger cannot write to test paths. Mandatory green validation, independent findings and the human checkpoint gate all apply before Git records a task.
+GitHub publishing is optional. Add `--publish-github OWNER/REPO` to `run` to publish the final approved checkpoint, or add `--publish-each-task` to publish after each approved task. The repository must match the project's GitHub `origin`. The configured split-repository setup can also publish an allowlisted snapshot to public `main` after the merge and base checks. Keep private PRDs and credentials out of public exports. See the [publishing policy](GITHUB_PUSH.md).
 
-To publish after the final approved checkpoint, run `factory run PROJECT --publish-github OWNER/REPOSITORY` from a registered candidate branch. The push agent verifies GitHub `origin`, checks whether the branch can merge cleanly with `main`, and screens outgoing history using [GITHUB_PUSH.md](GITHUB_PUSH.md). `factory report PROJECT` includes the push result, merge conflict status, and GitHub comparison link.
+## Pipeline flow
 
-For a blocked first task on an empty baseline, `factory retest demo --reason "CORRECTION"` can return the task to the tester when an assertion contradicts the approved criteria. The factory records the reason and replays red with only the corrected tests before validating the candidate again.
+### Requirements and planning
 
-## Read the factory PRD
-
-Supply your own requirements documents as read-only inputs through an existing registration. Use the ignored `PRD/` directory for private copies.
-
-```sh
-factory agent run PROJECT_ID prd --input PRD/PRD-01-BOOTSTRAP.pdf --input PRD/PRD-02-FACTORY.pdf
-factory artifact PROJECT_ID standalone-prd.json
+```mermaid
+flowchart TD
+    IDEA[Product idea] --> INTENT[Clarify intent and draft a PRD]
+    PRD[Existing PRD] --> VALIDATE[Validate the PRD]
+    INTENT --> VALIDATE
+    VALIDATE --> PRD_GATE{Human approves PRD}
+    PRD_GATE --> INGEST[Break requirements into issues]
+    INGEST --> ARCH[Design the architecture]
+    ARCH --> PLAN[Sequence tasks with acceptance criteria]
+    PLAN --> PLAN_GATE{Human approves plan}
+    PLAN_GATE --> TASK[Run the first task]
 ```
 
-To plan the factory build, use the factory PRD as the primary input and the bootstrap PRD as a reference. For the gated `factory handoff` command, place the two inputs at the paths shown above. Once a live benchmark, provider checks and a verified Git revision are available, the command prepares a separate bootstrap snapshot, candidate Git worktree and candidate runtime state. It copies the PRDs into the private runtime snapshot without adding them to Git. See the [readiness report](docs/readiness.md) for the current verification status.
+### Task delivery and publishing
+
+```mermaid
+flowchart TD
+    START[Approved task] --> TESTER[Tester writes behavioral tests]
+    TESTER --> RED{New test fails as expected in Docker}
+    RED -->|Yes| CODER[Coder implements the change]
+    RED -->|No| STOP[Stop for operator review]
+    CODER --> GREEN{Mandatory Docker tests pass}
+    GREEN -->|Retry available| DEBUG[Debugger revises the code]
+    DEBUG --> GREEN
+    GREEN -->|Retries exhausted| STOP
+    GREEN -->|Pass| REVIEW[Independent code review]
+    REVIEW -->|Pass| EVAL[Independent evaluation]
+    REVIEW -->|Blocking finding| STOP
+    EVAL -->|Pass| APPROVE{Human approves checkpoint}
+    EVAL -->|Blocking finding| STOP
+    APPROVE --> COMMIT[Commit to the registered Git branch]
+    COMMIT -->|More tasks| START
+    COMMIT -->|Last task| DONE[Project complete]
+    COMMIT -. Optional publishing .-> PUSH[Scan outgoing changes and push the candidate branch]
+    PUSH -. Configured public mirror .-> PUBLIC[Scan the allowlisted snapshot and merge it to public main if checks pass]
+```
