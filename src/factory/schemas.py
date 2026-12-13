@@ -252,6 +252,20 @@ class Evaluation(Contract):
     summary: Text
 
 
+class ObservedDefect(Contract):
+    bug_id: Identifier
+    requirement_ids: list[Identifier]
+    severity: Severity
+    source_agent: Identifier
+    reproducible: bool
+    steps_to_reproduce: list[str]
+    expected_behavior: str
+    actual_behavior: str
+    evidence: list[dict[str, Any] | str]
+    blocking: bool
+    status: Text
+
+
 class FileChange(Contract):
     path: Text
     content: str
