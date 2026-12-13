@@ -265,6 +265,25 @@ class ValidationProfiles(Contract):
 
 
 class Settings:
+    def project_workspace(self, name: str) -> Path:
+        """Select a Git workspace directly under the sibling Projects directory."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) or re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name, re.IGNORECASE
+        ):
+            raise FactoryError("Project folder must be a single portable directory name")
+
+        projects = self.root.parent / "Projects"
+        workspace = projects / name
+        try:
+            for directory in (projects, workspace):
+                if directory.is_symlink() or directory.is_junction():
+                    raise FactoryError("Named project paths cannot use directory links")
+                if directory.resolve(strict=True) != directory or not directory.is_dir():
+                    raise FactoryError("Named project path must be a directory below Projects")
+        except (OSError, RuntimeError) as exc:
+            raise FactoryError("Named project directory could not be resolved below Projects") from exc
+        return workspace
+
     def __init__(self, root: Path, *, subscriptions: bool = False):
         self.root = root.resolve(strict=True)
         self.subscriptions = subscriptions

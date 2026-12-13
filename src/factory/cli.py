@@ -31,7 +31,9 @@ def defaults() -> tuple[Path, Path]:
 
 def project_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("id")
-    parser.add_argument("--workspace", type=Path, required=True)
+    workspace = parser.add_mutually_exclusive_group(required=True)
+    workspace.add_argument("--workspace", type=Path, help="Use an explicit Git workspace")
+    workspace.add_argument("--project-folder", metavar="NAME", help="Use a sibling Projects/NAME checkout")
     parser.add_argument("--reference-prd", type=Path, action="append", default=[])
     parser.add_argument("--external-models", action="store_true")
     parser.add_argument("--budget-microusd", type=int, default=0)
@@ -156,9 +158,11 @@ async def dispatch(args: argparse.Namespace) -> Any:
     if command == "project":
         if args.action == "attach":
             return workflow.attach(args.id, args.prd, args.reference_prd).model_dump()
+        workspace = (args.workspace if args.project_folder is None
+                     else settings.project_workspace(args.project_folder))
         return workflow.register(
             args.id,
-            args.workspace,
+            workspace,
             prd=getattr(args, "prd", None),
             prompt=getattr(args, "prompt", None),
             supplement=getattr(args, "supplement", None),
