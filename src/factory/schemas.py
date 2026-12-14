@@ -426,6 +426,16 @@ class BudgetReservation(Contract):
     usage: dict[BudgetMetric, int]
 
 
+class ParallelTaskClaim(Contract):
+    project: Identifier
+    task: Identifier
+    lease: str
+    repository: str
+    workspace: str
+    scopes: list[str]
+    budget: BudgetReservation
+
+
 ContextKind = Literal["decision", "fact", "hypothesis"]
 
 

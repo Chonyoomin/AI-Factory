@@ -1,6 +1,6 @@
 import ast
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +16,7 @@ from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
-    TaskIntegrationResult, TaskWorktree,
+    BudgetMetric, ParallelTaskClaim, TaskIntegrationResult, TaskWorktree,
     AgentContext,
     AgentResult,
     AgentTask,
@@ -242,6 +242,94 @@ class Workflow:
         with self.store.lock(f"workspace:{root}"):
             self.store.register(project, artifacts)
         return project
+
+    async def run_parallel_tasks(
+        self, project_id: str, task_ids: list[str],
+        execute: Callable[[AgentTask, Callable[[str, str, str | None], str]], Awaitable[None]],
+        *, budget: dict[BudgetMetric, int] | None = None,
+    ) -> dict[str, str]:
+        """Run admitted tasks in their prepared worktrees via a LangGraph execution node.
+
+        The trusted executor receives a scoped write function. It owns the task work
+        and does not integrate revisions. The admission budget is a temporary hold.
+        Provider usage is accounted by the inference router.
+        """
+        if len(set(task_ids)) != len(task_ids):
+            raise FactoryError("Parallel task IDs must be unique")
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            self.store.apply_control(project)
+            target = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{target.root}"):
+                self._assert_snapshot(project, target)
+                self.store.reconcile_parallel_tasks(project_id)
+                return await self._run_parallel_tasks(project, target, task_ids, execute, budget or {"tokens": 1})
+
+    async def _run_parallel_tasks(
+        self, project: Project, target: Workspace, task_ids: list[str],
+        execute: Callable[[AgentTask, Callable[[str, str, str | None], str]], Awaitable[None]],
+        budget: dict[BudgetMetric, int],
+    ) -> dict[str, str]:
+        tasks = {task.task_id: task for task in self._task_plan(project)}
+        if set(task_ids) - tasks.keys():
+            raise FactoryError("Parallel task is outside the approved project plan")
+        model = self.settings.models.agents["coder"]
+        capacity = self.settings.models.models[model].concurrency
+        common = task_git(target).call("rev-parse", "--path-format=absolute", "--git-common-dir")
+        repository = str(Path(common.decode().strip()).resolve(strict=True))
+        outcomes: dict[str, str] = {}
+        admitted: dict[str, tuple[AgentTask, TaskWorktree, ParallelTaskClaim]] = {}
+
+        async def run_node(state: GraphState) -> GraphState:
+            task, record, claim = admitted[state["stage"]]
+
+            def write(path: str, content: str, previous: str | None) -> str:
+                with self.store.parallel_task_write(claim, path):
+                    workspace, _, _ = self._task_workspace(target, record)
+                    return workspace.edit(path, content, previous, claim.scopes, "coder")
+
+            try:
+                await execute(task, write)
+                outcomes[task.task_id] = "completed"
+                return state
+            finally:
+                self.store.release_parallel_task(claim)
+
+        graph = StateGraph(GraphState)
+        graph.add_node("execute", run_node)
+        graph.add_edge(START, "execute")
+        graph.add_edge("execute", END)
+        driver = graph.compile()
+        try:
+            for task_id in task_ids:
+                task = tasks[task_id]
+                validate_task(task, target)
+                try:
+                    record = self._require_task_worktree(project, task_id)
+                    workspace, _, _ = self._task_workspace(target, record)
+                    assert_disjoint(target.root, workspace.root)
+                except (FactoryError, OSError):
+                    outcomes[task_id] = "workspace"
+                    continue
+                claim, reason = self.store.claim_parallel_task(
+                    project.id, task, model=model, capacity=capacity, repository=repository,
+                    workspace=str(workspace.root), budget=budget,
+                )
+                if claim is None:
+                    outcomes[task_id] = reason
+                else:
+                    admitted[task_id] = task, record, claim
+            results = await asyncio.gather(
+                *(driver.ainvoke({"stage": task_id}) for task_id in admitted), return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        finally:
+            for _, _, claim in admitted.values():
+                self.store.release_parallel_task(claim)
+        return {task_id: outcomes[task_id] for task_id in task_ids}
 
     def prepare_task_worktree(self, project_id: str, task_id: str) -> TaskWorktree:
         """Open a dedicated local branch from the recorded project revision."""

@@ -16,7 +16,7 @@ from pydantic import Field
 from factory.config import FactoryError
 from factory.memory import audit_record, checkpoint_records, normalize
 from factory.schemas import (
-    Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, Plan, WorkingMemory,
+    AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -123,6 +123,10 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS dispatch_reservation (
                     project TEXT NOT NULL, task TEXT NOT NULL, model TEXT NOT NULL, lease TEXT NOT NULL,
+                    PRIMARY KEY (project, task)
+                );
+                CREATE TABLE IF NOT EXISTS parallel_task_claim (
+                    project TEXT NOT NULL, task TEXT NOT NULL, value TEXT NOT NULL,
                     PRIMARY KEY (project, task)
                 );
                 CREATE TABLE IF NOT EXISTS scoped_budget_limit (
@@ -547,6 +551,111 @@ class Store:
         with self.connect() as conn:
             self._log(conn, project, kind, data)
 
+    @staticmethod
+    def _parallel_overlap(left: list[str], right: list[str]) -> bool:
+        first = [path.casefold().rstrip("/") for path in left]
+        second = [path.casefold().rstrip("/") for path in right]
+        return any(a == b or a.startswith(b + "/") or b.startswith(a + "/") for a in first for b in second)
+
+    @staticmethod
+    def _parallel_claims(conn: sqlite3.Connection) -> list[ParallelTaskClaim]:
+        return [ParallelTaskClaim.model_validate_json(value)
+                for (value,) in conn.execute("SELECT value FROM parallel_task_claim")]
+
+    def claim_parallel_task(
+        self, project_id: str, task: AgentTask, *, model: str, capacity: int,
+        repository: str, workspace: str, budget: dict[BudgetMetric, int],
+    ) -> tuple[ParallelTaskClaim | None, str]:
+        self._budget_units(budget)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            project = self._project_row(conn, project_id)
+            if project.status != "ready" or conn.execute(
+                "SELECT 1 FROM control WHERE project = ?", (project_id,)
+            ).fetchone():
+                return None, "control"
+            for dependency in task.dependencies:
+                row = conn.execute("SELECT value FROM artifact WHERE project = ? AND name = ?",
+                                   (project_id, f"{dependency}-checkpoint.json")).fetchone()
+                if row is None or not json.loads(row[0]).get("commit"):
+                    return None, "dependency"
+            for current in self._parallel_claims(conn):
+                if current.project == project_id and current.task == task.task_id:
+                    return None, "workspace"
+                left, right = Path(current.workspace), Path(workspace)
+                if left.is_relative_to(right) or right.is_relative_to(left):
+                    return None, "workspace"
+                if Path(current.repository) == Path(repository) and self._parallel_overlap(current.scopes, task.allowed_paths):
+                    return None, "scope"
+            active = conn.execute(
+                "SELECT COUNT(*) FROM dispatch_reservation WHERE model = ?", (model,)
+            ).fetchone()[0]
+            if active >= capacity or conn.execute(
+                "SELECT 1 FROM dispatch_reservation WHERE project = ? AND task = ?", (project_id, task.task_id)
+            ).fetchone():
+                return None, "capacity"
+            lease = uuid4().hex
+            context = BudgetContext(project=project_id, agent="coder", task=task.task_id, request=lease)
+            try:
+                reservation = self._reserve_budget(conn, context, budget, clamp_runtime=False)
+            except BudgetExhausted:
+                return None, "budget"
+            claim = ParallelTaskClaim(project=project_id, task=task.task_id, lease=lease, repository=repository,
+                                      workspace=workspace, scopes=task.allowed_paths, budget=reservation)
+            conn.execute("INSERT INTO dispatch_reservation VALUES (?, ?, ?, ?)",
+                         (project_id, task.task_id, model, lease))
+            conn.execute("INSERT INTO parallel_task_claim VALUES (?, ?, ?)",
+                         (project_id, task.task_id, claim.model_dump_json()))
+            self._log(conn, project_id, "parallel_task_admitted", {"task": task.task_id, "model": model})
+            return claim, "admitted"
+
+    @contextmanager
+    def parallel_task_write(self, claim: ParallelTaskClaim, path: str) -> Iterator[None]:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._parallel_claims(conn)
+            dispatch = conn.execute("SELECT lease FROM dispatch_reservation WHERE project = ? AND task = ?",
+                                    (claim.project, claim.task)).fetchone()
+            if claim not in current or dispatch != (claim.lease,):
+                raise FactoryError("Task no longer owns its parallel reservation")
+            if conn.execute("SELECT 1 FROM control WHERE project = ?", (claim.project,)).fetchone():
+                raise FactoryError("A project control request prevents task writes")
+            name = path.casefold()
+            if not any(name == scope.casefold() or (scope.endswith("/") and name.startswith(scope.casefold()))
+                       for scope in claim.scopes):
+                raise FactoryError("Write is outside the reserved task scope")
+            if any(peer != claim and Path(peer.repository) == Path(claim.repository) and
+                   self._parallel_overlap(peer.scopes, [path]) for peer in current):
+                raise FactoryError("Write conflicts with another active task scope")
+            yield
+
+    def release_parallel_task(self, claim: ParallelTaskClaim) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._release_parallel_task(conn, claim)
+
+    def _release_parallel_task(self, conn: sqlite3.Connection, claim: ParallelTaskClaim) -> None:
+        row = conn.execute("SELECT value FROM parallel_task_claim WHERE project = ? AND task = ?",
+                           (claim.project, claim.task)).fetchone()
+        if row is None or ParallelTaskClaim.model_validate_json(row[0]) != claim:
+            return
+        self._settle_budget(conn, claim.budget, dict.fromkeys(claim.budget.usage, 0))
+        conn.execute("DELETE FROM parallel_task_claim WHERE project = ? AND task = ?", (claim.project, claim.task))
+        conn.execute("DELETE FROM dispatch_reservation WHERE project = ? AND task = ? AND lease = ?",
+                     (claim.project, claim.task, claim.lease))
+        self._log(conn, claim.project, "parallel_task_released", {"task": claim.task})
+
+    def reconcile_parallel_tasks(self, project: str) -> None:
+        """Reclaim abandoned leases while the caller exclusively owns the project lock."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._reconcile_parallel_tasks(conn, project)
+
+    def _reconcile_parallel_tasks(self, conn: sqlite3.Connection, project: str) -> None:
+        for claim in self._parallel_claims(conn):
+            if claim.project == project:
+                self._release_parallel_task(conn, claim)
+
     def reserve_dispatch(self, project: str, task: str, model: str, capacity: int) -> str | None:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -581,6 +690,7 @@ class Store:
             self._reconcile_dispatch(conn, project)
 
     def _reconcile_dispatch(self, conn: sqlite3.Connection, project: str) -> None:
+        self._reconcile_parallel_tasks(conn, project)
         released = conn.execute("DELETE FROM dispatch_reservation WHERE project = ?", (project,)).rowcount
         if released:
             self._log(conn, project, "dispatch_capacity_reconciled", {"released": released})
