@@ -11,11 +11,12 @@ from langgraph.graph import END, START, StateGraph
 from factory.agents import OUTPUTS, Agent
 from factory.config import FactoryError, Settings, ValidationProfile
 from factory.documents import declared_requirement_ids, load_sections
-from factory.execution import DockerRunner, RecoverableFailure, expected_test_failure, protected_profile_path, run_validation_profile
+from factory.execution import task_git, merge_task_tree, DockerRunner, RecoverableFailure, expected_test_failure, protected_profile_path, run_validation_profile
 from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
+    TaskIntegrationResult, TaskWorktree,
     AgentContext,
     AgentResult,
     AgentTask,
@@ -241,6 +242,204 @@ class Workflow:
         with self.store.lock(f"workspace:{root}"):
             self.store.register(project, artifacts)
         return project
+
+    def prepare_task_worktree(self, project_id: str, task_id: str) -> TaskWorktree:
+        """Open a dedicated local branch from the recorded project revision."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._worktree_task(project, task_id)
+            target = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{target.root}"):
+                self._assert_snapshot(project, target)
+                git = task_git(target)
+                record = self._task_worktree(project, task_id)
+                if record is None:
+                    if not project.head:
+                        raise FactoryError("Task worktrees require a committed project base")
+                    git.assert_index_clean(project.head)
+                    git.assert_worktree_clean(target, project.inventory)
+                    key = fingerprint({"project": project.id, "workspace": project.workspace, "task": task_id})
+                    record = TaskWorktree(
+                        project_id=project.id, task_id=task_id, checkpoint_id=key, base=project.head,
+                        branch=f"refs/heads/codex/work-{key[:24]}",
+                        worktree=str(self.store.home / "task-worktrees" / key[:24]),
+                    )
+                    if git.call("rev-parse", "--verify", record.branch, optional=True):
+                        raise FactoryError("Task branch already exists outside the workflow")
+                    if Path(record.worktree).exists() or Path(record.worktree).is_symlink():
+                        raise FactoryError("Task worktree already exists outside the workflow")
+                    self._save_task_worktree(project, record, "task_worktree_reserved")
+                directory = Path(record.worktree)
+                directory.parent.mkdir(exist_ok=True)
+                if directory.parent.resolve(strict=True) != directory.parent or directory.parent.is_symlink():
+                    raise FactoryError("Task worktree storage moved or became a link")
+                if not directory.exists():
+                    branch = git.call("rev-parse", "--verify", record.branch, optional=True).decode().strip()
+                    if branch and branch != record.base:
+                        raise FactoryError("Missing task worktree has a changed branch")
+                    if branch:
+                        git.call("worktree", "add", str(directory), record.branch.removeprefix("refs/heads/"))
+                    else:
+                        git.call("worktree", "add", "-b", record.branch.removeprefix("refs/heads/"),
+                                 str(directory), record.base)
+                self._task_workspace(target, record)
+                return record
+
+    def checkpoint_task_worktree(self, project_id: str, task_id: str, approval: Approval) -> TaskWorktree:
+        """Bind approval to the exact checked-out task revision."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            task = self._worktree_task(project, task_id)
+            record = self._require_task_worktree(project, task_id)
+            target = Workspace(Path(project.workspace), self.settings.security)
+            workspace, git, head = self._task_workspace(target, record)
+            self._validate_task_revision(task, record, workspace, git, head)
+            expected = fingerprint({"checkpoint_id": record.checkpoint_id, "head": head})
+            if approval.gate != "checkpoint" or not approval.approved or approval.fingerprint != expected:
+                raise FactoryError("Task checkpoint approval does not match the task revision")
+            if record.integration or record.pending_operation:
+                raise FactoryError("A task cannot be reapproved after integration has started")
+            record.checkpoint = head
+            self._save_task_worktree(project, record, "task_worktree_checkpoint", approval)
+            return record
+
+    def integrate_task(self, project_id: str, task_id: str) -> TaskIntegrationResult:
+        return self._reconcile_task(project_id, task_id, "integrate")
+
+    def rollback_task(self, project_id: str, task_id: str) -> TaskIntegrationResult:
+        return self._reconcile_task(project_id, task_id, "rollback")
+
+    def _worktree_task(self, project: Project, task_id: str) -> AgentTask:
+        for task in self._task_plan(project):
+            if task.task_id == task_id:
+                return task
+        raise FactoryError("Task is outside the approved project plan")
+
+    def _task_worktree(self, project: Project, task_id: str) -> TaskWorktree | None:
+        data = self._get(project, f"{task_id}-worktree.json", None)
+        return TaskWorktree.model_validate(data) if data is not None else None
+
+    def _require_task_worktree(self, project: Project, task_id: str) -> TaskWorktree:
+        record = self._task_worktree(project, task_id)
+        if record is None:
+            raise FactoryError("Prepare the task worktree before operating on its checkpoint")
+        if (record.project_id, record.task_id) != (project.id, task_id):
+            raise FactoryError("Task worktree belongs to a different project or task")
+        return record
+
+    def _save_task_worktree(
+        self, project: Project, record: TaskWorktree, event: str, approval: Approval | None = None,
+    ) -> None:
+        artifacts: dict[str, Any] = {f"{record.task_id}-worktree.json": record.model_dump()}
+        if approval is not None:
+            artifacts[f"{record.task_id}-worktree-approval.json"] = approval.model_dump()
+        self.store.checkpoint(project, event, {"task": record.task_id}, artifacts)
+
+    def _task_workspace(self, target: Workspace, record: TaskWorktree) -> tuple[Workspace, Git, str]:
+        workspace = Workspace(Path(record.worktree), self.settings.security)
+        git = task_git(workspace)
+        branch, head = git.identity()
+        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if branch != record.branch or head is None or git.call(*common) != task_git(target).call(*common):
+            raise FactoryError("Task worktree Git identity changed")
+        git.call("merge-base", "--is-ancestor", record.base, head)
+        return workspace, git, head
+
+    def _validate_task_revision(
+        self, task: AgentTask, record: TaskWorktree, workspace: Workspace, git: Git, head: str,
+    ) -> None:
+        git.assert_index_clean(head)
+        git.assert_worktree_clean(workspace, workspace.snapshot())
+        paths = git.call("diff", "--name-only", "--no-renames", "-z", record.base, head, "--")
+        if not paths:
+            raise FactoryError("Task branch has no integration changes")
+        self._validate_task_paths(task, workspace, paths)
+
+    def _validate_task_paths(self, task: AgentTask, workspace: Workspace, paths: bytes) -> None:
+        for raw in paths.split(b"\0"):
+            if not raw:
+                continue
+            path = raw.decode()
+            workspace.path(path)
+            if not matches(path, task.allowed_paths) or not matches(path, workspace.config.write_paths):
+                raise FactoryError("Task checkpoint changes a path outside the approved scope")
+
+    def _reconcile_task(
+        self, project_id: str, task_id: str, operation: str,
+    ) -> TaskIntegrationResult:
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            task = self._worktree_task(project, task_id)
+            record = self._require_task_worktree(project, task_id)
+            target = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{target.root}"):
+                return self._reconcile_task_at_target(project, task, record, target, operation)
+
+    def _reconcile_task_at_target(
+        self, project: Project, task: AgentTask, record: TaskWorktree, target: Workspace, operation: str,
+    ) -> TaskIntegrationResult:
+        git = task_git(target)
+        branch, head = git.identity()
+        if branch != project.branch or not head or not project.head:
+            raise FactoryError("The registered project branch changed")
+        git.call("merge-base", "--is-ancestor", project.head, head)
+        git.assert_index_clean(head)
+        git.assert_worktree_clean(target, target.snapshot())
+        if record.pending_operation is not None:
+            if record.pending_operation != operation or head not in {record.pending_target, record.pending_revision}:
+                raise FactoryError("The pending task operation no longer matches the project revision")
+        elif operation == "integrate":
+            if record.integration:
+                git.call("merge-base", "--is-ancestor", record.rollback or record.integration, head)
+                return TaskIntegrationResult(revision=record.rollback or record.integration)
+            workspace, source_git, current = self._task_workspace(target, record)
+            if record.checkpoint is None or current != record.checkpoint:
+                raise FactoryError("Integration requires a current approved task checkpoint")
+            self._validate_task_revision(task, record, workspace, source_git, current)
+            change = current
+        else:
+            if record.rollback:
+                git.call("merge-base", "--is-ancestor", record.rollback, head)
+                return TaskIntegrationResult(revision=record.rollback)
+            if not record.integration or not record.integration_base:
+                raise FactoryError("Rollback requires a recorded integration")
+            git.call("merge-base", "--is-ancestor", record.integration, head)
+            prior = git.call("rev-parse", f"{record.integration_base}^{{tree}}").decode().strip()
+            change = git.call("commit-tree", prior, "-p", record.integration,
+                              "-m", f"Reverse task {task.task_id}").decode().strip()
+
+        if record.pending_operation is None:
+            tree = merge_task_tree(git, head, change)
+            if tree is None:
+                return TaskIntegrationResult(conflict=True)
+            applied_paths = git.call("diff", "--name-only", "--no-renames", "-z", head, tree, "--")
+            self._validate_task_paths(task, target, applied_paths)
+            revision = git.call("commit-tree", tree, "-p", head,
+                                "-m", f"Factory {operation} task {task.task_id}").decode().strip()
+            record.pending_target = head
+            record.pending_revision = revision
+            record.pending_operation = operation
+            self._save_task_worktree(project, record, "task_git_operation_prepared")
+        revision = record.pending_revision
+        if revision is None:
+            raise FactoryError("The pending task operation lacks a revision")
+        if head != revision:
+            git.call("merge", "--ff-only", revision)
+        if git.identity() != (project.branch, revision):
+            raise FactoryError("The project did not advance to the exact planned revision")
+        project.head = revision
+        project.inventory = target.snapshot()
+        project.baseline = project.inventory.copy()
+        if operation == "integrate":
+            record.integration = revision
+            record.integration_base = record.pending_target
+        else:
+            record.rollback = revision
+        record.pending_operation = None
+        record.pending_target = None
+        record.pending_revision = None
+        self._save_task_worktree(project, record, f"task_{operation}_complete")
+        return TaskIntegrationResult(revision=revision)
 
     def attach(self, project_id: str, prd: Path, references: list[Path]) -> Project:
         with self.store.lock(project_id):

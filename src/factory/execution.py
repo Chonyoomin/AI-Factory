@@ -11,7 +11,7 @@ from typing import BinaryIO, get_args
 from factory.config import FactoryError, ValidationProfile
 from factory.persistence import redact
 from factory.schemas import FailureEvidence, FailureKind, ProfileCheckResult, Tool, Validation, ValidationCategory
-from factory.security import Workspace
+from factory.security import Git, Workspace
 
 OUTPUT_LIMIT = 12_000
 
@@ -42,6 +42,23 @@ class RecoverableFailure(FactoryError):
             missing_context=missing_context or [],
             reasoning_justification=redact(reasoning_justification) if reasoning_justification else None,
         )
+
+
+def task_git(workspace: Workspace) -> Git:
+    git = Git(workspace.root)
+    if git.call("config", "--name-only", "--get-regexp", r"^(filter|merge)\.", optional=True):
+        raise FactoryError("Task worktrees require a repository without custom merge drivers or filters")
+    return git
+
+
+def merge_task_tree(git: Git, target: str, change: str) -> str | None:
+    result = git.call("merge-tree", "--write-tree", target, change, optional=True)
+    if not result:
+        return None
+    tree = result.decode().splitlines()[0]
+    if git.call("cat-file", "-t", tree).strip() != b"tree":
+        raise FactoryError("Git did not return a valid integration tree")
+    return tree
 
 
 def bounded_read(stream: BinaryIO, data: bytearray) -> None:

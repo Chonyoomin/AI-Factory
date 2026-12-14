@@ -150,6 +150,27 @@ class AgentTask(Contract):
     retry_limit: int = Field(default=3, ge=0, le=3)
 
 
+class TaskWorktree(Contract):
+    project_id: Identifier
+    task_id: Identifier
+    checkpoint_id: Text
+    worktree: Text
+    branch: Text
+    base: Text
+    checkpoint: str | None = None
+    integration: str | None = None
+    integration_base: str | None = None
+    rollback: str | None = None
+    pending_target: str | None = None
+    pending_revision: str | None = None
+    pending_operation: Literal["integrate", "rollback"] | None = None
+
+
+class TaskIntegrationResult(Contract):
+    revision: str | None = None
+    conflict: bool = False
+
+
 class Plan(Contract):
     tasks: list[AgentTask] = Field(min_length=1, max_length=100)
 
