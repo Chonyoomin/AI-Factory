@@ -60,6 +60,14 @@ Repeat at each checkpoint until the project is complete. Use `factory --subscrip
 
 GitHub publishing is optional. Add `--publish-github OWNER/REPO` to `run` to publish the final approved checkpoint, or add `--publish-each-task` to publish after each approved task. The repository must match the project's GitHub `origin`. The configured split-repository setup can also publish an allowlisted snapshot to public `main` after the merge and base checks. Keep private PRDs and credentials out of public exports. See the [publishing policy](GITHUB_PUSH.md).
 
+## Configuration documents
+
+- [AGENTS.md](AGENTS.md) defines agent responsibilities and tool permissions.
+- [MODELS.md](MODELS.md) defines model assignments and provider settings.
+- [ROUTER.md](ROUTER.md) defines effort profiles and resource allocation.
+- [SKILLS.md](SKILLS.md) defines skill assignments.
+- [EVALUATION.md](EVALUATION.md) defines evaluation gates.
+
 ## Pipeline flow
 
 ### Requirements and planning
