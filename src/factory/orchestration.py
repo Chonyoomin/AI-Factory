@@ -21,6 +21,11 @@ from factory.schemas import (
     AgentResult,
     AgentTask,
     Approval,
+    Architecture,
+    ProjectEvaluationEvent,
+    ProjectEvaluationRequest,
+    ProjectEvaluationReport,
+    ProjectEvaluationVerdict,
     Constraint,
     ContextApproval,
     ContextEntry,
@@ -98,6 +103,21 @@ STAGES = (
     "supplement",
 )
 PLANNING_STAGES = {"intent", "prd", "intake_intent", "supplement", "ingestion", "architecture", "planning"}
+
+
+PROJECT_EVALUATION_DEFAULTS: dict[ProjectEvaluationEvent, tuple[str, ...]] = {
+    "implementation_attempt": ("tests",),
+    "task_completed": ("reviewer", "execution_evaluator"),
+    "phase_completed": ("execution_evaluator",),
+    "feature_completed": ("functional_evaluator", "bug_detector"),
+    "milestone_completed": ("user_simulator", "bug_detector", "architect"),
+    "change_accepted": ("regression_evaluator",),
+    "integration_completed": ("regression_evaluator",),
+    "sensitive_change": ("security_evaluator",),
+    "architecture_drift": ("architect",),
+    "project_completed": ("final_evaluator",),
+    "release": ("tests", "security_evaluator", "final_evaluator"),
+}
 
 
 class GraphState(TypedDict):
@@ -671,6 +691,116 @@ class Workflow:
             self.store.checkpoint(project, "standalone", {"agent": agent}, {key: results})
             return {"artifact": key, "results": results}
 
+    async def evaluate_project_event(
+        self, project_id: str, event: ProjectEvaluationEvent, task_id: str, *, attempt: int = 1,
+        user_facing: bool = False, risk: str = "minor", cost_pressure: bool = False,
+    ) -> dict[str, Any]:
+        """Run and record the checks selected for a project event at its exact revision."""
+        request = ProjectEvaluationRequest(event=event, task_id=task_id, attempt=attempt,
+                                           user_facing=user_facing, risk=risk, cost_pressure=cost_pressure)
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            self.store.apply_control(project)
+            if project.status not in {"ready", "complete"} or project.gate or project.question:
+                raise FactoryError("Project is not ready for evaluation")
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                task = self._worktree_task(project, request.task_id)
+                validate_task(task, ws)
+                return (await self._run_project_evaluation(project, ws, task, request)).model_dump()
+
+    @staticmethod
+    def _project_evaluation_schedule(request: ProjectEvaluationRequest) -> list[str]:
+        defaults = list(PROJECT_EVALUATION_DEFAULTS[request.event])
+        if request.event == "feature_completed" and request.user_facing:
+            defaults.insert(1, "user_simulator")
+        if request.risk == "high" and not request.cost_pressure:
+            defaults = list(dict.fromkeys([*defaults, "regression_evaluator", "security_evaluator"]))
+        return defaults
+
+    async def _run_project_evaluation(
+        self, project: Project, ws: Workspace, task: AgentTask, request: ProjectEvaluationRequest,
+    ) -> ProjectEvaluationReport:
+        report = ProjectEvaluationReport(
+            **request.model_dump(), revision=self._revision(project),
+            scheduled=self._project_evaluation_schedule(request),
+        )
+        sequence = self.store.begin_project_evaluation(project.id, report)
+        if "tests" in report.scheduled:
+            try:
+                image = self.runner.check(ws)
+                for command in task.validation_commands:
+                    run = self.runner.run(ws, command, "run_tests")
+                    if run.command != command or not image.startswith("sha256:") or run.environment != f"docker:{image}":
+                        raise FactoryError("Deterministic validation does not match the approved Docker runner")
+                    report.deterministic_validation.append(run)
+            except (FactoryError, OSError) as exc:
+                report.validation_error = redact(str(exc))[:300]
+        for role in report.scheduled:
+            if role != "tests":
+                self._assert_snapshot(project, ws)
+                report.independent_verdicts.append(
+                    await self._project_event_verdict(project, ws, task, report, role)
+                )
+        self._assert_snapshot(project, ws)
+        commands_pass = "tests" not in report.scheduled or (
+            not report.validation_error
+            and [run.command for run in report.deterministic_validation] == task.validation_commands
+            and all(run.passed for run in report.deterministic_validation)
+        )
+        report.passed = commands_pass and all(verdict.status == "passed" for verdict in report.independent_verdicts)
+        report.state = "complete"
+        self.store.finish_project_evaluation(project.id, sequence, report)
+        return report
+
+    async def _project_event_verdict(
+        self, project: Project, ws: Workspace, task: AgentTask, report: ProjectEvaluationReport, role: str,
+    ) -> ProjectEvaluationVerdict:
+        try:
+            result = await self._invoke(
+                project, ws, role, f"Evaluate project event {report.event} at the recorded revision.",
+                {"revision": report.revision, "validation": [run.model_dump() for run in report.deterministic_validation]},
+                task, resumable_question=False,
+            )
+            if result is None or result.question or not result.payload:
+                return ProjectEvaluationVerdict(role=role, status="unavailable", detail="No independent verdict")
+            if role == "architect":
+                Architecture.model_validate(result.payload)
+                passed = True
+            elif role == "reviewer":
+                review = Review.model_validate(result.payload)
+                passed = review.approved and not blocked(review)
+            else:
+                evaluation = Evaluation.model_validate(result.payload)
+                try:
+                    self._require_passing_evaluation(task, role, evaluation)
+                    passed = True
+                except FactoryError:
+                    passed = False
+            return ProjectEvaluationVerdict(role=role, status="passed" if passed else "failed", payload=result.payload)
+        except (FactoryError, OSError, ValueError) as exc:
+            return ProjectEvaluationVerdict(role=role, status="unavailable", detail=redact(str(exc))[:300])
+
+    def require_project_evaluation_release(self, project_id: str) -> None:
+        with self.store.lock(project_id):
+            self._require_managed_release_evaluation(self.store.get(project_id), required=True)
+
+    def _require_managed_release_evaluation(self, project: Project, *, required: bool = False) -> None:
+        history = self.store.project_evaluation_history(project.id)
+        if not required and not history:
+            return
+        revision = self._revision(project)
+        latest = next((item for item in reversed(history)
+                       if item["event"] == "release" and item["revision"] == revision), None)
+        if not latest or latest["state"] != "complete" or not latest["passed"]:
+            raise FactoryError("A passing release evaluation is required for this project revision")
+        required_roles = {"security_evaluator", "final_evaluator"}
+        actual = {item["role"] for item in latest["independent_verdicts"] if item["status"] == "passed"}
+        if not required_roles.issubset(actual) or not latest["deterministic_validation"]:
+            raise FactoryError("The release evaluation lacks mandatory independent verdicts or validation")
+
     def handoff_release(
         self, project_id: str, approval: ReleaseApproval | None
     ) -> ReleaseCandidate:
@@ -839,6 +969,7 @@ class Workflow:
         *,
         detached: bool = False,
         recovery: RecoveryRoute | None = None,
+        resumable_question: bool = True,
     ) -> AgentResult | None:
         if task and role in {"tester", "coder", "debugger", "regression_evaluator"}:
             tasks = self._get(project, "ISSUE_TASK_TRACE.json", {}).get("tasks", {})
@@ -895,7 +1026,7 @@ class Workflow:
                     ],
                 },
             )
-        if result.question and not detached:
+        if result.question and not detached and resumable_question:
             if project.question_count >= 20:
                 raise FactoryError("Project exceeded its resumable question limit")
             project.question_count += 1
@@ -3137,6 +3268,8 @@ class Workflow:
             raise FactoryError("Candidate revision has no passing independent review")
 
     def _checkpoint_value(self, project: Project, task: AgentTask) -> dict[str, Any]:
+        if isinstance(project, Project) and project.status == "complete":
+            self._require_managed_release_evaluation(self.store.get(project.id))
         if project.candidate:
             self._require_green_review(project, task)
             for role in EVALUATORS:

@@ -16,7 +16,7 @@ from pydantic import Field
 from factory.config import FactoryError
 from factory.memory import audit_record, checkpoint_records, normalize
 from factory.schemas import (
-    AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, WorkingMemory,
+    AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, ProjectEvaluationReport, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -149,6 +149,9 @@ class Store:
                     project TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
                     record TEXT NOT NULL, searchable TEXT NOT NULL,
                     PRIMARY KEY(project, kind, source_id)
+                );
+                CREATE TABLE IF NOT EXISTS project_evaluation_run (
+                    sequence INTEGER PRIMARY KEY, project TEXT NOT NULL, value TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS project_context (
                     project TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
@@ -450,6 +453,43 @@ class Store:
             "INSERT OR REPLACE INTO artifact VALUES (?, ?, ?)",
             [(project, name, encode(clean(value))) for name, value in artifacts.items()],
         )
+
+    def begin_project_evaluation(self, project: str, report: ProjectEvaluationReport) -> int:
+        with self.connect() as conn:
+            result = conn.execute(
+                "INSERT INTO project_evaluation_run(project, value) VALUES (?, ?)",
+                (project, encode(clean(report.model_dump()))),
+            )
+            assert result.lastrowid is not None
+            self._log(conn, project, "project_evaluation_scheduled", {
+                "run": result.lastrowid, "event": report.event, "task": report.task_id, "revision": report.revision,
+            })
+            return result.lastrowid
+
+    def finish_project_evaluation(self, project: str, sequence: int, report: ProjectEvaluationReport) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM project_evaluation_run WHERE project = ? AND sequence = ?",
+                               (project, sequence)).fetchone()
+            if row is None:
+                raise FactoryError("Unknown project evaluation run")
+            pending = ProjectEvaluationReport.model_validate_json(row[0])
+            if (pending.state != "pending" or report.state != "complete"
+                    or (pending.event, pending.task_id, pending.revision) !=
+                       (report.event, report.task_id, report.revision)):
+                raise FactoryError("Project evaluation receipt does not match its schedule")
+            conn.execute("UPDATE project_evaluation_run SET value = ? WHERE project = ? AND sequence = ?",
+                         (encode(clean(report.model_dump())), project, sequence))
+            self._log(conn, project, "project_evaluation_recorded", {
+                "run": sequence, "event": report.event, "task": report.task_id,
+                "revision": report.revision, "passed": report.passed,
+            })
+
+    def project_evaluation_history(self, project: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [json.loads(value) for (value,) in conn.execute(
+                "SELECT value FROM project_evaluation_run WHERE project = ? ORDER BY sequence", (project,)
+            )]
 
     def artifact(self, project: str, name: str) -> Any:
         with self.connect() as conn:

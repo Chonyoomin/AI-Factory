@@ -339,6 +339,45 @@ class Validation(Contract):
         return self.exit_code == 0 and not self.timed_out
 
 
+ProjectEvaluationEvent = Literal[
+    "implementation_attempt", "task_completed", "phase_completed", "feature_completed",
+    "milestone_completed", "change_accepted", "integration_completed", "sensitive_change",
+    "architecture_drift", "project_completed", "release",
+]
+
+
+class ProjectEvaluationRequest(Contract):
+    event: ProjectEvaluationEvent
+    task_id: Identifier
+    attempt: int = Field(default=1, ge=1)
+    user_facing: bool = False
+    risk: Literal["minor", "high"] = "minor"
+    cost_pressure: bool = False
+
+
+class ProjectEvaluationVerdict(Contract):
+    role: Identifier
+    status: Literal["passed", "failed", "unavailable"]
+    payload: dict[str, Any] | None = None
+    detail: str | None = None
+
+
+class ProjectEvaluationReport(Contract):
+    event: ProjectEvaluationEvent
+    task_id: Identifier
+    attempt: int
+    revision: str
+    risk: Literal["minor", "high"]
+    user_facing: bool
+    cost_pressure: bool
+    scheduled: list[str]
+    passed: bool = False
+    state: Literal["pending", "complete"] = "pending"
+    deterministic_validation: list[Validation] = Field(default_factory=list)
+    validation_error: str | None = None
+    independent_verdicts: list[ProjectEvaluationVerdict] = Field(default_factory=list)
+
+
 class ProfileCheckResult(Contract):
     category: ValidationCategory
     mandatory: bool
