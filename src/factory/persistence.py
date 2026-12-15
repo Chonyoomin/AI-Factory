@@ -16,7 +16,7 @@ from pydantic import Field
 from factory.config import FactoryError
 from factory.memory import audit_record, checkpoint_records, normalize
 from factory.schemas import (
-    AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, ProjectEvaluationReport, WorkingMemory,
+    AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, DefectTransition, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, ProjectEvaluationReport, WorkingMemory,
 )
 
 SECRET_PATTERNS = (
@@ -149,6 +149,10 @@ class Store:
                     project TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
                     record TEXT NOT NULL, searchable TEXT NOT NULL,
                     PRIMARY KEY(project, kind, source_id)
+                );
+                CREATE TABLE IF NOT EXISTS defect_transition (
+                    sequence INTEGER PRIMARY KEY, project TEXT NOT NULL, defect TEXT NOT NULL,
+                    value TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS project_evaluation_run (
                     sequence INTEGER PRIMARY KEY, project TEXT NOT NULL, value TEXT NOT NULL
@@ -453,6 +457,31 @@ class Store:
             "INSERT OR REPLACE INTO artifact VALUES (?, ?, ?)",
             [(project, name, encode(clean(value))) for name, value in artifacts.items()],
         )
+
+    def append_defect_transition(
+        self, project: str, transition: DefectTransition, *, expected_length: int,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            length = conn.execute(
+                "SELECT COUNT(*) FROM defect_transition WHERE project = ? AND defect = ?",
+                (project, transition.defect_id),
+            ).fetchone()[0]
+            if length != expected_length:
+                raise FactoryError("The defect history advanced during the transition")
+            conn.execute("INSERT INTO defect_transition(project, defect, value) VALUES (?, ?, ?)",
+                         (project, transition.defect_id, encode(clean(transition.model_dump()))))
+            self._log(conn, project, "defect_transition", {
+                "defect": transition.defect_id, "phase": transition.phase,
+                "actor_role": transition.role, "revision": transition.revision,
+            })
+
+    def defect_history(self, project: str, defect: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [json.loads(value) for (value,) in conn.execute(
+                "SELECT value FROM defect_transition WHERE project = ? AND defect = ? ORDER BY sequence",
+                (project, defect),
+            )]
 
     def begin_project_evaluation(self, project: str, report: ProjectEvaluationReport) -> int:
         with self.connect() as conn:

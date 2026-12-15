@@ -287,6 +287,22 @@ class ObservedDefect(Contract):
     status: Text
 
 
+DefectPhase = Literal[
+    "detected", "reproduced", "unreproducible", "regression_test", "correction_task",
+    "implemented", "validated", "re_evaluated", "closed", "escalated",
+]
+
+
+class DefectTransition(Contract):
+    defect_id: Identifier
+    phase: DefectPhase
+    role: Identifier
+    revision: Text
+    task_id: Identifier
+    artifact: str | None = None
+    evidence: dict[str, Any]
+
+
 class FileChange(Contract):
     path: Text
     content: str

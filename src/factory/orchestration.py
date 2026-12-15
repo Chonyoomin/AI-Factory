@@ -21,7 +21,7 @@ from factory.schemas import (
     AgentResult,
     AgentTask,
     Approval,
-    Architecture,
+    Architecture, DefectPhase, DefectTransition, ObservedDefect,
     ProjectEvaluationEvent,
     ProjectEvaluationRequest,
     ProjectEvaluationReport,
@@ -117,6 +117,14 @@ PROJECT_EVALUATION_DEFAULTS: dict[ProjectEvaluationEvent, tuple[str, ...]] = {
     "architecture_drift": ("architect",),
     "project_completed": ("final_evaluator",),
     "release": ("tests", "security_evaluator", "final_evaluator"),
+}
+
+
+DEFECT_INDEPENDENT_ROLES = {"reviewer", "bug_detector", "functional_evaluator", "regression_evaluator"}
+DEFECT_PREREQUISITES: dict[DefectPhase, DefectPhase] = {
+    "reproduced": "detected", "unreproducible": "detected", "regression_test": "reproduced",
+    "correction_task": "regression_test", "implemented": "correction_task", "validated": "implemented",
+    "re_evaluated": "validated", "closed": "re_evaluated", "escalated": "re_evaluated",
 }
 
 
@@ -690,6 +698,124 @@ class Workflow:
             key = f"standalone-{agent}.json"
             self.store.checkpoint(project, "standalone", {"agent": agent}, {key: results})
             return {"artifact": key, "results": results}
+
+    def record_defect_detection(
+        self, project_id: str, task_id: str, defect: ObservedDefect,
+    ) -> dict[str, Any]:
+        """Open a finding. Reproduction is a distinct, evidence-bound transition."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                task = self._worktree_task(project, task_id)
+                if defect.source_agent not in DEFECT_INDEPENDENT_ROLES | {"user_simulator"}:
+                    raise FactoryError("Defect detection requires a review or evaluation role")
+                if not defect.evidence or not defect.requirement_ids or set(defect.requirement_ids) - set(task.requirement_ids):
+                    raise FactoryError("Defect detection requires evidence and approved requirements")
+                entry = DefectTransition(
+                    defect_id=defect.bug_id, phase="detected", role=defect.source_agent, task_id=task_id,
+                    revision=self._revision(project), evidence=defect.model_dump(),
+                )
+                self.store.append_defect_transition(project.id, entry, expected_length=0)
+                return entry.model_dump()
+
+    def advance_defect(
+        self, project_id: str, defect_id: str, phase: DefectPhase, *, role: str, artifact: str,
+    ) -> dict[str, Any]:
+        """Apply a transition from a trusted workflow role against current project evidence."""
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                history = self.store.defect_history(project.id, defect_id)
+                self._check_defect_transition(history, phase, role)
+                proof = self.store.artifact(project.id, artifact)
+                revision = self._revision(project)
+                if not isinstance(proof, dict) or proof.get("defect_id") != defect_id or proof.get("revision") != revision:
+                    raise FactoryError("Defect evidence does not match its project revision and finding")
+                task_id = self._check_defect_evidence(project, ws, history, phase, proof)
+                entry = DefectTransition(
+                    defect_id=defect_id, phase=phase, role=role, task_id=task_id, revision=revision,
+                    artifact=artifact, evidence=proof,
+                )
+                self.store.append_defect_transition(project.id, entry, expected_length=len(history))
+                return entry.model_dump()
+
+    @staticmethod
+    def _check_defect_transition(history: list[dict[str, Any]], phase: DefectPhase, role: str) -> None:
+        if not history or phase not in DEFECT_PREREQUISITES:
+            raise FactoryError("A recorded detection is required")
+        if phase in {"closed", "escalated", "re_evaluated"} and role not in DEFECT_INDEPENDENT_ROLES:
+            raise FactoryError("An independent role is required for defect disposition")
+        if history[-1]["phase"] != DEFECT_PREREQUISITES[phase]:
+            if phase == "correction_task":
+                raise FactoryError("Correction requires recorded failing regression-test evidence")
+            if phase in {"closed", "escalated"}:
+                raise FactoryError("Disposition requires independent re-evaluation")
+            raise FactoryError("The defect transition is out of order")
+        authorities = {
+            "reproduced": DEFECT_INDEPENDENT_ROLES | {"user_simulator"},
+            "unreproducible": DEFECT_INDEPENDENT_ROLES | {"user_simulator"},
+            "regression_test": {"tester"}, "correction_task": {"planner"},
+            "implemented": {"coder", "debugger"}, "validated": {"tester"},
+        }
+        if phase in authorities and role not in authorities[phase]:
+            raise FactoryError("The role cannot record this defect transition")
+
+    def _check_defect_evidence(
+        self, project: Project, ws: Workspace, history: list[dict[str, Any]],
+        phase: DefectPhase, proof: dict[str, Any],
+    ) -> str:
+        source = history[0]["task_id"]
+        task_id = next((entry["task_id"] for entry in history if entry["phase"] == "correction_task"), source)
+        if phase in {"reproduced", "unreproducible"}:
+            if proof.get("observed") is not (phase == "reproduced"):
+                raise FactoryError("The recorded observation does not establish the finding outcome")
+        elif phase == "regression_test":
+            source_task = self._worktree_task(project, source)
+            run = Validation.model_validate(proof.get("run"))
+            path = proof.get("path")
+            if not isinstance(path, str) or not matches(path, ws.config.test_paths):
+                raise FactoryError("Regression evidence requires a test path")
+            ws.path(path)
+            if (not matches(path, source_task.allowed_paths) or run.command not in source_task.validation_commands
+                    or not run.environment.startswith("docker:sha256:") or run.timed_out or run.exit_code != 1
+                    or f"FAILED {path}::" not in run.stdout):
+                raise FactoryError("Regression evidence requires a failing approved Docker test")
+        elif phase == "correction_task":
+            task_id = proof.get("task_id")
+            if not isinstance(task_id, str) or task_id == source:
+                raise FactoryError("A distinct approved correction task is required")
+            task = self._worktree_task(project, task_id)
+            if not set(history[0]["evidence"]["requirement_ids"]).issubset(task.requirement_ids):
+                raise FactoryError("The correction task does not cover the finding requirements")
+            regression_path = history[-1]["evidence"]["path"]
+            if not matches(regression_path, task.allowed_paths):
+                raise FactoryError("The correction task does not cover the recorded regression test")
+        elif phase in {"implemented", "validated", "re_evaluated"}:
+            if proof.get("task_id") != task_id:
+                raise FactoryError("Evidence does not match the approved correction task")
+            if phase == "implemented" and (not project.head or proof.get("checkpoint") != project.head):
+                raise FactoryError("Implementation evidence requires the current Git checkpoint")
+            if phase == "validated":
+                runs = [Validation.model_validate(run) for run in proof.get("runs", [])]
+                task = self._worktree_task(project, task_id)
+                if ([run.command for run in runs] != task.validation_commands or
+                        not all(run.passed and run.environment.startswith("docker:sha256:") for run in runs)):
+                    raise FactoryError("Correction requires passing mandatory Docker validation")
+            if phase in {"validated", "re_evaluated"} and history[-1]["revision"] != self._revision(project):
+                raise FactoryError("Correction evidence is for a different revision")
+            if phase == "re_evaluated" and type(proof.get("passed")) is not bool:
+                raise FactoryError("An independent re-evaluation verdict is required")
+        elif phase in {"closed", "escalated"}:
+            independent = history[-1]
+            if independent["revision"] != self._revision(project):
+                raise FactoryError("Independent re-evaluation is for a different revision")
+            if independent["evidence"]["passed"] != (phase == "closed"):
+                raise FactoryError("Disposition does not match the independent verdict")
+        return task_id
 
     async def evaluate_project_event(
         self, project_id: str, event: ProjectEvaluationEvent, task_id: str, *, attempt: int = 1,
