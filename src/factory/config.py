@@ -2,11 +2,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from factory.schemas import Contract, Identifier, Tool, ValidationCategory, ValidationProfileKind
 
@@ -284,12 +286,14 @@ class Settings:
             raise FactoryError("Named project directory could not be resolved below Projects") from exc
         return workspace
 
-    def __init__(self, root: Path, *, subscriptions: bool = False):
+    def __init__(self, root: Path, *, subscriptions: bool = False,
+                 documents: dict[str, Any] | None = None):
         self.root = root.resolve(strict=True)
         self.subscriptions = subscriptions
         self._verify_snapshot()
-        self.agents = AgentConfig.model_validate(read_yaml(self.root / "AGENTS.md", True))
-        self.models = ModelConfig.model_validate(read_yaml(self.root / "MODELS.md", True))
+        self.documents = documents if documents is not None else self.read_documents(self.root)
+        self.agents = AgentConfig.model_validate(self.documents["AGENTS.md"])
+        self.models = ModelConfig.model_validate(self.documents["MODELS.md"])
         alternatives = self.models.subscription_alternatives
         for original, replacement in alternatives.items():
             source = self.models.models.get(original)
@@ -308,9 +312,10 @@ class Settings:
             self.models.agents = {
                 name: alternatives.get(model, model) for name, model in self.models.agents.items()
             }
-        self.skills = SkillConfig.model_validate(read_yaml(self.root / "SKILLS.md", True))
-        self.router = RouterConfig.model_validate(read_yaml(self.root / "ROUTER.md", True))
-        security = read_yaml(self.root / "configs/security.yaml")
+        self.skills = SkillConfig.model_validate(self.documents["SKILLS.md"])
+        self.router = RouterConfig.model_validate(self.documents["ROUTER.md"])
+        security_document = self.documents["configs/security.yaml"]
+        security = dict(security_document) if isinstance(security_document, dict) else security_document
         profiles = security.pop("validation_profiles", None) if isinstance(security, dict) else None
         self.security = SecurityConfig.model_validate(security)
         self.validation_profiles = ValidationProfiles.model_validate(profiles) if profiles is not None else None
@@ -343,6 +348,47 @@ class Settings:
         if len(commands) != len(set(commands)):
             raise FactoryError("Duplicate command authorization")
 
+    @staticmethod
+    def read_documents(root: Path) -> dict[str, Any]:
+        documents = {name: read_yaml(root / name, True) for name in ("AGENTS.md", "MODELS.md", "SKILLS.md", "ROUTER.md")}
+        documents["configs/security.yaml"] = read_yaml(root / "configs/security.yaml")
+        evaluation = root / "EVALUATION.md"
+        documents["EVALUATION.md"] = evaluation.read_text(encoding="utf-8") if evaluation.is_file() else ""
+        return documents
+
+    @property
+    def configuration_revision(self) -> str:
+        effective = {name: getattr(self, name).model_dump()
+                     for name in ("agents", "models", "skills", "router", "security")}
+        effective["validation_profiles"] = self.validation_profiles.model_dump() if self.validation_profiles else None
+        effective["evaluation"] = self.documents["EVALUATION.md"]
+        effective["subscriptions"] = self.subscriptions
+        return hashlib.sha256(json.dumps(effective, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+    def resolve_settings(
+        self, *, defaults: dict[str, Any], budget_ceiling: int, allow_external_models: bool,
+        project: dict[str, Any] | None = None, task: dict[str, Any] | None = None,
+        fallback: dict[str, Any] | None = None, project_authorized: bool = False, task_authorized: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve approved run settings and enforce the operator's mandatory limits."""
+        if type(budget_ceiling) is not int or budget_ceiling < 0 or type(allow_external_models) is not bool:
+            raise FactoryError("Invalid mandatory limits")
+        result = {"timeout_seconds": self.security.timeout_seconds, "budget_microusd": 0, "external_models": False}
+        effective = {**(fallback or {}), **defaults}
+        if project_authorized:
+            effective.update(project or {})
+        if task_authorized:
+            effective.update(task or {})
+        if effective.keys() - result.keys():
+            raise FactoryError("Unknown configurable run setting")
+        result.update(effective)
+        timeout, budget, external = (result[name] for name in ("timeout_seconds", "budget_microusd", "external_models"))
+        if type(timeout) is not int or timeout < 1 or type(budget) is not int or budget < 0 or type(external) is not bool:
+            raise FactoryError("Invalid configurable run setting")
+        return {"timeout_seconds": min(timeout, self.security.timeout_seconds),
+                "budget_microusd": min(budget, budget_ceiling),
+                "external_models": external and allow_external_models}
+
     @property
     def active_models(self) -> set[str]:
         return set(self.models.agents.values())
@@ -365,3 +411,105 @@ class Settings:
                     raise ValueError
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise FactoryError("Frozen bootstrap files failed manifest verification") from exc
+
+
+
+class ConfigurationRegistry:
+    """Manage the operator's configuration revisions and reload receipts."""
+
+    def __init__(self, root: Path, state: Path, *, subscriptions: bool = False):
+        self.root = root.resolve()
+        self.database = state.resolve() / "configuration.sqlite3"
+        self.subscriptions = subscriptions
+        self.scope = json.dumps([str(self.root), subscriptions])
+
+    @contextmanager
+    def _connect(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.database, timeout=10)
+        try:
+            with connection:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS config_active (scope TEXT PRIMARY KEY, revision TEXT NOT NULL, documents TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS config_audit (seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, "
+                    "status TEXT NOT NULL, revision TEXT, detail TEXT)"
+                )
+                yield connection
+        finally:
+            connection.close()
+
+    def _active_row(self, connection):
+        return connection.execute(
+            "SELECT revision, documents FROM config_active WHERE scope = ?", (self.scope,),
+        ).fetchone()
+
+    def active(self) -> Settings:
+        if self.database.exists():
+            with self._connect() as connection:
+                row = self._active_row(connection)
+            if row:
+                settings = Settings(self.root, subscriptions=self.subscriptions, documents=json.loads(row[1]))
+                if settings.configuration_revision != row[0]:
+                    raise FactoryError("Stored configuration revision no longer matches the effective settings")
+                return settings
+        return Settings(self.root, subscriptions=self.subscriptions)
+
+    def reload(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = self._active_row(connection)
+            try:
+                settings = Settings(self.root, subscriptions=self.subscriptions)
+                if previous:
+                    self._require_same_policy(json.loads(previous[1]), settings.documents)
+                revision = settings.configuration_revision
+            except (FactoryError, ValidationError, OSError, yaml.YAMLError, TypeError) as exc:
+                revision = previous[0] if previous else None
+                return self._record(connection, "rejected", revision, type(exc).__name__)
+            connection.execute(
+                "INSERT INTO config_active VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET "
+                "revision = excluded.revision, documents = excluded.documents",
+                (self.scope, revision, json.dumps({
+                    **settings.documents, "MODELS.md": settings.models.model_dump(),
+                }, sort_keys=True)),
+            )
+            return self._record(connection, "active", revision, None)
+
+    @staticmethod
+    def _require_same_policy(previous: dict[str, Any], current: dict[str, Any]) -> None:
+        for name in ("configs/security.yaml", "EVALUATION.md"):
+            if previous[name] != current[name]:
+                raise FactoryError("Reload cannot alter mandatory security or evaluation policy")
+        for role, old in previous["AGENTS.md"]["agents"].items():
+            active = current["AGENTS.md"]["agents"][role]
+            if any(old[field] != active[field] for field in ("tools", "prompt", "output")):
+                raise FactoryError("Reload cannot alter the agent authorization boundary")
+
+    def _record(self, connection, status: str, revision: str | None, detail: str | None) -> dict[str, Any]:
+        connection.execute("INSERT INTO config_audit(scope, status, revision, detail) VALUES (?, ?, ?, ?)",
+                           (self.scope, status, revision, detail))
+        return {"status": status, "revision": revision, "detail": detail}
+
+    def status(self) -> dict[str, Any]:
+        if not self.database.exists():
+            return {"revision": None, "audit": []}
+        with self._connect() as connection:
+            active = self._active_row(connection)
+            audit = [{"status": status, "revision": revision, "detail": detail}
+                     for status, revision, detail in connection.execute(
+                "SELECT status, revision, detail FROM config_audit WHERE scope = ? ORDER BY seq", (self.scope,),
+            )]
+        return {"revision": active[0] if active else None, "audit": audit}
+
+    def diagnose(self) -> dict[str, Any]:
+        active = self.status()["revision"]
+        try:
+            settings = Settings(self.root, subscriptions=self.subscriptions)
+            if active is not None:
+                self.active()
+        except (FactoryError, ValidationError, OSError, yaml.YAMLError, TypeError) as exc:
+            return {"valid": False, "active_revision": active, "error": type(exc).__name__}
+        return {"valid": True, "active_revision": active or settings.configuration_revision,
+                "input_revision": settings.configuration_revision}

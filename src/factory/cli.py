@@ -11,7 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from factory import __version__
-from factory.config import FactoryError, Settings, env_value
+from factory.config import ConfigurationRegistry, FactoryError, env_value
 from factory.doctor import doctor
 from factory.handoff import prepare_handoff
 from factory.orchestration import Workflow
@@ -57,6 +57,9 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--subscriptions", action="store_true", help="Use the signed-in provider CLIs")
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    configuration = commands.add_parser("config").add_subparsers(dest="action", required=True)
+    configuration.add_parser("reload")
+    configuration.add_parser("status")
     report = commands.add_parser("doctor")
     report.add_argument("--probe", action="store_true")
     report.add_argument("--benchmark-local", action="store_true")
@@ -106,17 +109,30 @@ def parser() -> argparse.ArgumentParser:
 
 
 async def dispatch(args: argparse.Namespace) -> Any:
-    settings = Settings(args.config_root, subscriptions=args.subscriptions)
     command = args.command
+    registry = ConfigurationRegistry(args.config_root, args.state, subscriptions=args.subscriptions)
+    if command == "config":
+        if args.action == "status":
+            return registry.status()
+        result = registry.reload()
+        if result["status"] == "rejected":
+            return {**result, "status": "blocked", "reload_status": "rejected"}
+        return result
+    if command == "doctor":
+        diagnostic = registry.diagnose()
+        if not diagnostic["valid"]:
+            return {"status": "blocked", "configuration": diagnostic}
+    settings = registry.active()
     if command == "doctor":
         if args.benchmark_subscriptions and not args.subscriptions:
             raise FactoryError("Select --subscriptions to benchmark the subscription adapters")
-        return await doctor(
+        report = await doctor(
             settings,
             probe=args.probe or args.benchmark_local or args.benchmark_subscriptions,
             benchmark_local=args.benchmark_local,
             benchmark_subscriptions=args.benchmark_subscriptions,
         )
+        return {**report, "configuration": diagnostic}
     if command == "agents":
         return {
             name: spec.model_dump()
