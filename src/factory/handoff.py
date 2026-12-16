@@ -3,6 +3,7 @@ import json
 import re
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from zipfile import ZipFile
 
@@ -332,3 +333,87 @@ def verify_release_handoff(
             elif previous != receipt:
                 raise FactoryError("The recorded handoff does not match this release approval")
             return expected
+
+
+def export_product_handoff(
+    workflow: Workflow,
+    project_id: str,
+    approval: ReleaseApproval | None,
+    destination: Path,
+    *,
+    artifacts: tuple[str, ...],
+    install: tuple[str, ...],
+    run: tuple[str, ...],
+) -> dict[str, Any]:
+    """Export selected product files from an approved revision for standalone delivery."""
+    if not run:
+        raise FactoryError("A standalone run command is required")
+    for command in (install, run):
+        if (
+            not isinstance(command, tuple | list)
+            or any(not isinstance(argument, str) or "\x00" in argument for argument in command)
+            or (command and not command[0].strip())
+        ):
+            raise FactoryError("Delivery commands must be argument vectors")
+    if not isinstance(artifacts, tuple | list) or not artifacts:
+        raise FactoryError("Select the files required to install and run the product")
+
+    project = workflow.store.get(project_id)
+    workspace = Workspace(Path(project.workspace), workflow.settings.security)
+    manifest = "DELIVERY.json"
+    seen = {manifest.casefold()}
+    for artifact in artifacts:
+        if not isinstance(artifact, str):
+            raise FactoryError("Delivery artifacts must be relative file paths")
+        parts = workspace.parts(artifact)
+        if artifact.casefold() in seen or parts[0].casefold() == manifest.casefold():
+            raise FactoryError("Delivery artifacts must be unique and cannot use the manifest name")
+        seen.add(artifact.casefold())
+
+    try:
+        target = destination.parent.resolve(strict=True) / destination.name
+    except OSError as exc:
+        raise FactoryError("Delivery requires an existing parent directory") from exc
+    for occupied in (workspace.root, workflow.settings.root, workflow.store.home):
+        assert_disjoint(target, occupied)
+    if target.exists() or target.is_symlink():
+        raise FactoryError("Choose a new directory for standalone delivery")
+
+    candidate = verify_release_handoff(workflow, project_id, approval)
+    git = Git(workspace.root)
+    checksums: dict[str, str] = {}
+    receipt: dict[str, Any] = {
+        "version": 1, "revision": candidate.revision, "artifacts": checksums,
+        "install": list(install), "run": list(run),
+    }
+    try:
+        with TemporaryDirectory(prefix=".factory-delivery-", dir=target.parent) as temporary:
+            bundle = Path(temporary) / "bundle"
+            bundle.mkdir()
+            for artifact in artifacts:
+                entry = git.call(
+                    "--literal-pathspecs", "ls-tree", "-z", candidate.revision, "--", artifact,
+                )
+                metadata, _, name = entry.partition(b"\t")
+                fields = metadata.split()
+                if (
+                    len(fields) != 3
+                    or fields[0] not in (b"100644", b"100755")
+                    or fields[1] != b"blob"
+                    or name != artifact.encode("utf-8") + b"\0"
+                ):
+                    raise FactoryError(f"Delivery artifact must be a committed regular file: {artifact}")
+                content = git.call("cat-file", "blob", fields[2].decode("ascii"))
+                path = bundle / artifact
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                if fields[0] == b"100755":
+                    path.chmod(0o755)
+                checksums[artifact] = digest(content)
+            (bundle / manifest).write_text(encode(receipt), encoding="utf-8")
+            if target.exists() or target.is_symlink():
+                raise FactoryError("Choose a new directory for standalone delivery")
+            bundle.rename(target)
+    except OSError as exc:
+        raise FactoryError("Could not write the standalone delivery") from exc
+    return receipt
