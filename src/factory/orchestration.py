@@ -576,7 +576,56 @@ class Workflow:
             )
             return project
 
-    async def run(self, project_id: str, *, planning_only: bool = False) -> Project:
+    async def run_projects(
+        self, project_ids: list[str], *, concurrency: int | None = None,
+    ) -> dict[str, Project]:
+        """Run registered projects through the shared router and normal LangGraph workflow."""
+        if len(project_ids) != len(set(project_ids)):
+            raise FactoryError("Shared execution requires distinct project IDs")
+        if concurrency is not None and (type(concurrency) is not int or concurrency < 1):
+            raise FactoryError("Shared execution concurrency must be positive")
+        for project_id in project_ids:
+            self._check_billing_mode(self.store.get(project_id))
+        names = self.settings.active_models
+        capacity = sum(self.settings.models.models[name].concurrency for name in names)
+        limit = asyncio.Semaphore(min(concurrency or capacity, capacity))
+
+        async def dispatch(project_id: str) -> Project:
+            async with limit:
+                return await self.run(project_id, interruptible=True)
+
+        calls = [asyncio.create_task(dispatch(project_id)) for project_id in project_ids]
+        results = await asyncio.gather(*calls, return_exceptions=True)
+        completed = {}
+        for project_id, result in zip(project_ids, results, strict=True):
+            if isinstance(result, BaseException):
+                raise result
+            completed[project_id] = result
+        return completed
+
+    async def _run_interruptible_stage(self, project: Project, invocation: Awaitable[Any]) -> bool:
+        """Stop an active graph node before reconciling its durable cancellation."""
+        async def wait_for_cancel() -> None:
+            while self.store.pending_control(project.id) != "cancel":
+                await asyncio.sleep(0.05)
+
+        active = asyncio.ensure_future(invocation)
+        cancellation = asyncio.create_task(wait_for_cancel())
+        try:
+            completed, _ = await asyncio.wait((active, cancellation), return_when=asyncio.FIRST_COMPLETED)
+            if cancellation in completed:
+                await cancellation
+                return True
+            await active
+            return False
+        finally:
+            for child in (active, cancellation):
+                if not child.done():
+                    child.cancel()
+            await asyncio.gather(active, cancellation, return_exceptions=True)
+
+    async def run(self, project_id: str, *, planning_only: bool = False,
+                  interruptible: bool = False) -> Project:
         with self.store.lock(project_id):
             project, memory = self.store.restore_checkpoint(project_id)
             self._check_billing_mode(project)
@@ -623,7 +672,14 @@ class Workflow:
                     if planning_only and project.stage not in PLANNING_STAGES:
                         break
                     try:
-                        await compiled.ainvoke({"stage": project.stage})
+                        invocation = compiled.ainvoke({"stage": project.stage})
+                        if interruptible:
+                            if await self._run_interruptible_stage(project, invocation):
+                                project = self.store.get(project_id)
+                                self.store.apply_control(project)
+                                break
+                        else:
+                            await invocation
                     except BudgetExhausted as exc:
                         project = self.store.get(project_id)
                         self.store.apply_control(project)

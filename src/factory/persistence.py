@@ -764,6 +764,11 @@ class Store:
         if released:
             self._log(conn, project, "dispatch_capacity_reconciled", {"released": released})
 
+    def pending_control(self, project: str) -> Literal["pause", "cancel"] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT action FROM control WHERE project = ?", (project,)).fetchone()
+        return row[0] if row else None
+
     def has_control_request(self, project: str) -> bool:
         with self.connect() as conn:
             return conn.execute("SELECT 1 FROM control WHERE project = ?", (project,)).fetchone() is not None
