@@ -118,6 +118,7 @@ class ToolSession:
             "tool",
             agent=self.agent,
             tool=name,
+            task=self.task.task_id if self.task else None,
             path=request.path,
             command=request.command,
             artifact=request.artifact,
@@ -388,7 +389,8 @@ class Agent:
                 if resource not in {"SKILL.md", "LICENSE", "LICENSE-MIT", "NOTICE"}:
                     self.skills.read(skill, resource)
             self.store.log(
-                self.project.id, "skill", agent=self.id, skill=skill, revision=pin.revision
+                self.project.id, "skill", agent=self.id, skill=skill, revision=pin.revision,
+                task=task.task_id if task else None,
             )
             if skill == "caveman":
                 self.store.log(self.project.id, "caveman_invocation", agent=self.id,
@@ -557,5 +559,10 @@ class Agent:
                     raise FactoryError(
                         "User simulation requires evidence from an actual CLI invocation"
                     )
+            self.store.log(
+                self.project.id, "agent_outcome", agent=self.id,
+                task=task.task_id if task else None,
+                outcome="question" if result.question is not None else "completed",
+            )
             return result
         raise RecoverableFailure("tool_failure", f"{self.id} reached the tool round limit")

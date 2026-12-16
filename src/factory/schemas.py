@@ -441,6 +441,7 @@ class Usage(Contract):
     reasoning_tokens: int | None = Field(default=None, ge=0)
     cached_tokens: int | None = Field(default=None, ge=0)
     estimated_cost_microusd: int | None = Field(default=None, ge=0)
+    actual_cost_microusd: int | None = Field(default=None, ge=0)
 
 
 class RouteAssessment(Contract):

@@ -194,6 +194,7 @@ class HTTPAdapter:
                     content=choice["message"]["content"],
                     usage=Usage(
                         input_tokens=integer(usage, "prompt_tokens"),
+                        actual_cost_microusd=integer(usage, "actual_cost_microusd"),
                         output_tokens=integer(usage, "completion_tokens"),
                         reasoning_tokens=integer(
                             usage.get("completion_tokens_details") or {}, "reasoning_tokens"
@@ -242,6 +243,7 @@ class HTTPAdapter:
                     content=content,
                     usage=Usage(
                         input_tokens=total_input,
+                        actual_cost_microusd=integer(usage, "actual_cost_microusd"),
                         output_tokens=integer(usage, "output_tokens"),
                         cached_tokens=integer(usage, "cache_read_input_tokens"),
                     ),
@@ -287,6 +289,7 @@ class HTTPAdapter:
                 content=content,
                 usage=Usage(
                     input_tokens=integer(usage, "input_tokens"),
+                    actual_cost_microusd=integer(usage, "actual_cost_microusd"),
                     output_tokens=integer(usage, "output_tokens"),
                     cached_tokens=integer(usage.get("input_tokens_details") or {}, "cached_tokens"),
                     reasoning_tokens=integer(
@@ -402,6 +405,7 @@ class Router:
         observed: dict[BudgetMetric, int] = {}
         local_ms = scoped.usage.get("local_runtime_ms")
         response = None
+        outcome = "failed"
         try:
             async with asyncio.timeout(local_ms / 1000 if local_ms is not None else timeout):
                 response = await self.adapters[key].generate(request)
@@ -411,22 +415,38 @@ class Router:
                 if charge is not None:
                     cost = usage.input_tokens * input_rate + usage.output_tokens * output_rate
                     observed["commercial_cost_microusd"] = cost
-                    if not uncertain:
+                    if not uncertain and usage.estimated_cost_microusd is None:
                         usage.estimated_cost_microusd = cost
             if charge is not None:
                 response.effective_controls["cost_uncertain"] = uncertain or "commercial_cost_microusd" not in observed
+            outcome = "succeeded"
             return response
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
         finally:
+            elapsed = round((monotonic() - started) * 1000)
             if local_ms is not None:
-                observed["local_runtime_ms"] = round((monotonic() - started) * 1000)
-            self.store.log(
-                project.id, "routing_dispatch", agent=context.agent, model=key, decision=decision,
-                requested_settings={"effort": request.effort, "max_output_tokens": request.max_output_tokens},
-                effective_settings=response.effective_controls if response is not None else {},
-                reserved_cost_microusd=scoped.usage.get("commercial_cost_microusd"),
-                cost_uncertain=charge is not None and (uncertain or "commercial_cost_microusd" not in observed),
-            )
-            self.store.settle_inference(project, scoped, observed, charge=charge)
+                observed["local_runtime_ms"] = elapsed
+            try:
+                self.store.settle_inference(project, scoped, observed, charge=charge)
+            finally:
+                self.store.log(
+                    project.id, "routing_dispatch", agent=context.agent, model=key,
+                    model_id=env_value(spec.model), task=context.task, request_id=context.request,
+                    decision=decision, duration_ms=elapsed, outcome=outcome,
+                    model_config={
+                        "provider": spec.provider, "structured": spec.structured,
+                        "reasoning": spec.reasoning, "concurrency": spec.concurrency,
+                        "context_tokens": env_value(spec.context_tokens),
+                        "timeout_seconds": local_ms / 1000 if local_ms is not None else timeout,
+                    },
+                    requested_settings={"effort": request.effort, "max_output_tokens": request.max_output_tokens},
+                    effective_settings=response.effective_controls if response is not None else {},
+                    usage=(response.usage if response is not None else Usage()).model_dump(),
+                    reserved_cost_microusd=scoped.usage.get("commercial_cost_microusd"),
+                    cost_uncertain=charge is not None and (uncertain or "commercial_cost_microusd" not in observed),
+                )
 
     async def decide_route(
         self, project: Project, agent: str, payload: dict[str, Any], *,
@@ -512,7 +532,8 @@ class Router:
                            model=local, failure=type(exc).__name__)
             return None
         self.store.log(project.id, "routing_classification", agent=agent, model=local,
-                       usage=response.usage.model_dump(), assessment=assessment.model_dump())
+                       request_id=budget.request, usage=response.usage.model_dump(),
+                       assessment=assessment.model_dump())
         return assessment
 
     def compare_routes(
@@ -724,6 +745,7 @@ class Router:
                             "model",
                             agent=agent,
                             model=key,
+                            request_id=budget.request,
                             model_id=model_id(spec),
                             effort=effort,
                             attempt=attempt + 1,
@@ -745,6 +767,7 @@ class Router:
                         "model_failure",
                         agent=agent,
                         model=key,
+                        request_id=budget.request,
                         elapsed_ms=round((monotonic() - started) * 1000),
                         attempt=attempt + 1,
                         error=str(error),

@@ -19,7 +19,10 @@ from factory.schemas import (
     AgentTask, Approval, BudgetContext, BudgetMetric, BudgetReservation, BudgetScope, CommercialRoutingPolicy, Contract, ContextApproval, ContextEntry, ContextRecord, DefectTransition, ProjectContext, ExecutionRecord, Identifier, MemoryQuery, MemoryRecord, ParallelTaskClaim, Plan, ProjectEvaluationReport, WorkingMemory,
 )
 
+from factory.telemetry import summarize_inference
+
 SECRET_PATTERNS = (
+    re.compile(r"(?i)authorization\s*:\s*(?:basic|bearer)\s+\S+"),
     re.compile(
         r"(?:sk-(?:ant-)?[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})"
     ),
@@ -34,12 +37,73 @@ SENSITIVE_CONTEXT_ASSIGNMENT = re.compile(
 )
 
 
-def redact(value: str) -> str:
-    for name, secret in os.environ.items():
-        if len(secret) >= 6 and re.search(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", name, re.I):
-            value = value.replace(secret, "[REDACTED]")
+_AUDIT_SECRETS = {
+    "authorization", "proxy_authorization", "api_key", "x_api_key", "token", "password",
+    "secret", "private_key", "credential", "credentials", "cookie", "set_cookie",
+}
+
+
+def _environment_secrets() -> tuple[str, ...]:
+    return tuple(value for name, value in os.environ.items()
+                 if len(value) >= 6 and re.search(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", name, re.I))
+
+
+def _redact_text(value: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        value = value.replace(secret, "[REDACTED]")
     for pattern in SECRET_PATTERNS:
         value = pattern.sub("[REDACTED]", value)
+    return value
+
+
+def redact(value: str) -> str:
+    return _redact_text(value, _environment_secrets())
+
+
+def _secret_field(name: str) -> bool:
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).casefold().replace("-", "_")
+    return name in _AUDIT_SECRETS or name.endswith(
+        ("_token", "_password", "_secret", "_api_key", "_private_key", "_access_key")
+    )
+
+
+def _audit_command(arguments: list[Any] | tuple[Any, ...], secrets: tuple[str, ...]) -> list[Any]:
+    result = []
+    hide_next = False
+    for argument in arguments:
+        if (
+            isinstance(argument, str)
+            and argument.startswith("-")
+            and _secret_field(argument.lstrip("-").split("=", 1)[0])
+        ):
+            flag, equals, _ = argument.partition("=")
+            result.append(flag + "=[REDACTED]" if equals else flag)
+            hide_next = not equals
+        elif hide_next:
+            result.append("[REDACTED]")
+            hide_next = False
+        else:
+            result.append(audit_clean(argument, secrets))
+    return result
+
+
+def audit_clean(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value, secrets)
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            name = str(key)
+            if _secret_field(name):
+                sanitized = "[REDACTED]"
+            elif name == "command" and isinstance(item, list | tuple):
+                sanitized = _audit_command(item, secrets)
+            else:
+                sanitized = audit_clean(item, secrets)
+            result[_redact_text(name, secrets)] = sanitized
+        return result
+    if isinstance(value, list | tuple):
+        return [audit_clean(item, secrets) for item in value]
     return value
 
 
@@ -805,7 +869,7 @@ class Store:
             )
 
     def _log(self, conn: sqlite3.Connection, project: str, kind: str, data: dict[str, Any]) -> None:
-        sanitized = clean(data)
+        sanitized = audit_clean(data, _environment_secrets())
         cursor = conn.execute(
             "INSERT INTO audit(project,time,kind,value) VALUES (?,?,?,?)",
             (project, datetime.now(UTC).isoformat(), kind, encode(sanitized)),
@@ -815,14 +879,26 @@ class Store:
             self._put_memory(conn, project, record)
 
     def records(self, project: str) -> list[ExecutionRecord]:
+        secrets = _environment_secrets()
         with self.connect() as conn:
             return [
-                ExecutionRecord(sequence=s, project_id=project, time=t, kind=k, data=json.loads(v))
+                ExecutionRecord(sequence=s, project_id=project, time=t, kind=k,
+                                data=audit_clean(json.loads(v), secrets))
                 for s, t, k, v in conn.execute(
                     "SELECT seq,time,kind,value FROM audit WHERE project = ? ORDER BY seq",
                     (project,),
                 )
             ]
+
+    def execution_report(self, project: str) -> dict[str, Any]:
+        """Read the project's redacted local audit and inference totals."""
+        self.get(project)
+        events = self.records(project)
+        return {
+            "project_id": project,
+            "events": [event.model_dump() for event in events],
+            "inference": summarize_inference(events),
+        }
 
     def spent(self, project: str) -> int:
         with self.connect() as conn:

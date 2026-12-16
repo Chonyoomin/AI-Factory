@@ -67,6 +67,7 @@ from factory.schemas import (
     ValidationProfileKind,
 )
 from factory.skills import Skills
+from factory.telemetry import summarize_inference
 from factory.security import Git, Workspace, assert_disjoint, digest, matches, validate_task
 
 EVALUATORS = (
@@ -1966,7 +1967,8 @@ class Workflow:
         roles: dict[str, list[dict[str, Any]]] = {}
         calls: dict[str, dict[str, Any]] = {}
         pending = None
-        for record in self.store.records(project.id):
+        records = self.store.records(project.id)
+        for record in records:
             data = record.data
             if record.kind == "agent":
                 pending = None
@@ -2019,6 +2021,7 @@ class Workflow:
             ],
             "inference": {
                 "by_role": calls,
+                "usage": summarize_inference(records),
                 "subscription_calls": self.store.subscription_calls(project.id),
                 "commercial_accounted_microusd": self.store.spent(project.id),
             },
@@ -3167,15 +3170,18 @@ class Workflow:
         )
         if result is None:
             return
+        review = Review.model_validate(result.payload)
         self.store.checkpoint(
-            project, "review", artifacts=self._revision_verdict(project, task, "review", result.payload)
+            project, "review",
+            {"task": task.task_id, "agent": "reviewer", "passed": not blocked(review),
+             "findings": [item.model_dump() for item in review.findings]},
+            artifacts=self._revision_verdict(project, task, "review", result.payload),
         )
         if validation is not None and (
             not validation or not all(run.passed for run in validation)
         ):
             self._repair_validation(project, task)
             return
-        review = Review.model_validate(result.payload)
         if blocked(review):
             self._repair_validation(project, task, cause="review")
             if review.recovery:
@@ -3412,7 +3418,12 @@ class Workflow:
             record[self._evaluator_receipt_key(task, role)] = self._evaluator_receipt_value(
                 project, task, role, result.payload
             )
-        self.store.checkpoint(project, "evaluated", {"role": role, "task": task.task_id}, record)
+        self.store.checkpoint(
+            project, "evaluated",
+            {"role": role, "task": task.task_id, "passed": not blocked(evaluation),
+             "findings": [item.model_dump() for item in evaluation.findings]},
+            record,
+        )
         self._require_passing_evaluation(task, role, evaluation)
         if role == "final_evaluator":
             checkpoint = self._checkpoint_value(project, task)
