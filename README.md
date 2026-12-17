@@ -68,6 +68,10 @@ GitHub publishing is optional. Add `--publish-github OWNER/REPO` to `run` to pub
 - [SKILLS.md](SKILLS.md) defines skill assignments.
 - [EVALUATION.md](EVALUATION.md) defines evaluation gates.
 
+## Self-optimization
+
+Measure factory performance with `factory self optimize`. Factory checkpoints record runtime timing, and the workflow uses reviewed findings to propose scoped improvements and regression tests. See the [self-optimization guide](docs/self-optimization.md).
+
 ## Pipeline flow
 
 ### Requirements and planning
