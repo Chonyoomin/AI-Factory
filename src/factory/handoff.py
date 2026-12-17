@@ -269,20 +269,30 @@ def verify_release_handoff(
         if not project.candidate or project.status != "complete" or not project.head:
             raise FactoryError("A completed candidate is required for release handoff")
         saved = ReleaseCandidate.model_validate(store.artifact(project.id, RELEASE_ARTIFACT))
+        exact = fingerprint(saved.model_dump())
+        if project.supervised and RELEASE_HANDOFF not in store.artifact_names(project.id):
+            store.log(project.id, "approval_required", gate="release", fingerprint=exact, revision=project.head)
         if (
             approval is None
             or not approval.approved
             or not approval.actor.strip()
             or approval.project_id != project.id
             or approval.revision != project.head
-            or approval.evidence_fingerprint != fingerprint(saved.model_dump())
+            or approval.evidence_fingerprint != exact
         ):
+            if project.supervised:
+                store.log(project.id, "release_approval_denied", gate="release", revision=project.head,
+                          outcome="missing" if approval is None else "rejected_or_stale")
             raise FactoryError("Release handoff requires matching operator approval")
         ws = Workspace(Path(project.workspace), workflow.settings.security)
         with store.lock(f"workspace:{ws.root}"):
             workflow._assert_snapshot(project, ws)
             git = Git(ws.root)
             git.assert_index_clean(project.head)
+            if project.supervised:
+                assert_disjoint(ws.root, workflow.settings.root)
+                assert_disjoint(ws.root, store.home)
+                workflow._require_managed_release_evaluation(project, required=True)
             tasks = workflow._task_plan(project)
             task = tasks[-1]
             if project.task_index != len(tasks):
@@ -324,10 +334,13 @@ def verify_release_handoff(
                 artifacts[COMPATIBILITY_ARTIFACT] = {**comparison, "candidate_revision": project.head}
             previous = workflow._get(project, RELEASE_HANDOFF, None)
             if previous is None:
+                details = {"revision": expected.revision}
+                if project.supervised:
+                    details.update(gate="release", fingerprint=exact, outcome="approved", actor=approval.actor)
                 store.checkpoint(
                     project,
                     "release_handoff_verified",
-                    {"revision": expected.revision},
+                    details,
                     artifacts,
                 )
             elif previous != receipt:

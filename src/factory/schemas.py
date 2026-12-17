@@ -429,7 +429,7 @@ class TddCycle(Contract):
 
 
 class Approval(Contract):
-    gate: Literal["prd", "plan", "checkpoint"]
+    gate: Literal["prd", "architecture", "plan", "checkpoint"]
     fingerprint: Text
     approved: bool
     actor: Text

@@ -218,6 +218,7 @@ class Workflow:
         budget_microusd: int = 0,
         subscription_call_limit: int = 0,
         candidate: bool = False,
+        supervised: bool = False,
     ) -> Project:
         if prd is not None and prompt is not None:
             raise FactoryError("Choose either a PRD or a product prompt")
@@ -265,6 +266,7 @@ class Workflow:
             subscription_call_limit=subscription_call_limit,
             subscription_mode=self.settings.subscriptions,
             candidate=candidate,
+            supervised=supervised,
             baseline=inventory,
             inventory=inventory,
         )
@@ -1080,6 +1082,14 @@ class Workflow:
             project = self.store.get(project_id)
             if project.status != "waiting" or not project.question:
                 raise FactoryError("No agent question is awaiting an answer")
+            if project.gate == "architecture":
+                parts = text.split()
+                if len(parts) != 2 or parts[0] not in {"approve", "reject"}:
+                    raise FactoryError("Use approve or reject with the active architecture fingerprint")
+                return self._approve_locked(project, Approval(
+                    gate="architecture", fingerprint=parts[1], approved=parts[0] == "approve",
+                    actor="operator",
+                ))
             if project.waiting_agent == "validation_operator":
                 return self._answer_profile_operator_review(project, text)
             key = self._answers_key(project)
@@ -1094,36 +1104,64 @@ class Workflow:
     def approve(self, project_id: str, approval: Approval) -> Project:
         with self.store.lock(project_id):
             project = self.store.get(project_id)
-            if (
-                project.status != "waiting"
-                or project.gate != approval.gate
-                or project.pending_fingerprint != approval.fingerprint
-            ):
-                raise FactoryError("Approval does not match the active gate and fingerprint")
-            artifacts = {f"approval-{approval.gate}.json": approval.model_dump()}
-            if approval.approved and approval.gate == "prd":
-                artifacts.update(self._approve_intake(project, approval))
-            if approval.approved and approval.gate == "checkpoint":
-                task = self._task_plan(project)[project.task_index]
-                ws = Workspace(Path(project.workspace), self.settings.security)
-                with self.store.lock(f"workspace:{ws.root}"):
-                    self._assert_snapshot(project, ws)
-                    if fingerprint(self._checkpoint_value(project, task)) != approval.fingerprint:
-                        raise FactoryError("Checkpoint approval does not match the current candidate revision")
-            project.status = "ready" if approval.approved else "blocked"
-            project.stop_reason = None if approval.approved else "Human rejected the approval"
-            if approval.approved:
-                project.stage = {"prd": "ingestion", "plan": "testing", "checkpoint": "checkpoint"}[
-                    approval.gate
-                ]
-                project.gate = None
-                project.pending_fingerprint = None
-                project.section_index = 0
-            decision = approval.model_dump()
-            if approval.gate == "checkpoint":
-                decision["task_state"] = (TaskState.APPROVED if approval.approved else TaskState.CHANGES_REQUESTED).value
-            self.store.checkpoint(project, "approval", decision, artifacts)
-            return project
+            return self._approve_locked(project, approval)
+
+    def _approve_locked(self, project: Project, approval: Approval) -> Project:
+        if (
+            project.status != "waiting"
+            or project.gate != approval.gate
+            or project.pending_fingerprint != approval.fingerprint
+        ):
+            if project.supervised:
+                self.store.log(project.id, "approval_mismatch", gate=approval.gate,
+                               revision=self._revision(project))
+            raise FactoryError("Approval does not match the active gate and fingerprint")
+        if project.supervised:
+            if not approval.actor.strip():
+                raise FactoryError("Supervised approval requires an operator identity")
+            if approval.approved and approval.gate in {"architecture", "plan"}:
+                workspace = Workspace(Path(project.workspace), self.settings.security)
+                with self.store.lock(f"workspace:{workspace.root}"):
+                    self._assert_snapshot(project, workspace)
+                    if approval.gate == "architecture":
+                        value = self._architecture_approval_value(
+                            project, self.store.artifact(project.id, "architecture.json"),
+                        )
+                    else:
+                        plan = Plan.model_validate({"tasks": self.store.artifact(project.id, "TASKS.json")})
+                        value = self._plan_fingerprint(project, plan)
+                    if fingerprint(value) != approval.fingerprint:
+                        self.store.log(project.id, "approval_mismatch", gate=approval.gate,
+                                       revision=self._revision(project))
+                        raise FactoryError(f"Approval does not match the current {approval.gate}")
+        artifacts = {f"approval-{approval.gate}.json": approval.model_dump()}
+        if approval.approved and approval.gate == "prd":
+            artifacts.update(self._approve_intake(project, approval))
+        if approval.approved and approval.gate == "checkpoint":
+            task = self._task_plan(project)[project.task_index]
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                if fingerprint(self._checkpoint_value(project, task)) != approval.fingerprint:
+                    raise FactoryError("Checkpoint approval does not match the current candidate revision")
+        project.status = "ready" if approval.approved else "blocked"
+        project.stop_reason = None if approval.approved else "Human rejected the approval"
+        if approval.approved:
+            project.stage = {
+                "prd": "ingestion", "architecture": "planning", "plan": "testing", "checkpoint": "checkpoint",
+            }[approval.gate]
+            if approval.gate == "architecture":
+                project.question = None
+            project.gate = None
+            project.pending_fingerprint = None
+            project.section_index = 0
+        decision = approval.model_dump()
+        if project.supervised:
+            decision.update(revision=self._revision(project), outcome="approved" if approval.approved else "rejected")
+        if approval.gate == "checkpoint":
+            decision["task_state"] = (TaskState.APPROVED if approval.approved else TaskState.CHANGES_REQUESTED).value
+        self.store.checkpoint(project, "approval", decision, artifacts)
+        return project
 
     def _get(self, project: Project, key: str, default: Any) -> Any:
         if key not in self.store.artifact_names(project.id):
@@ -1235,6 +1273,8 @@ class Workflow:
         project.pending_fingerprint = fingerprint(value)
         project.status = "waiting"
         details = {"gate": label, "fingerprint": project.pending_fingerprint}
+        if project.supervised:
+            details["revision"] = self._revision(project)
         if label == "checkpoint":
             details["task_state"] = TaskState.AWAITING_APPROVAL.value
         self.store.checkpoint(project, "approval_required", details, artifacts)
@@ -1744,16 +1784,28 @@ class Workflow:
             },
         )
         if result:
-            self._move(
-                project,
-                "planning",
-                {
-                    "architecture.json": result.payload,
-                    "ARCHITECTURE.md": result.payload["markdown"],
-                    "ARCHITECTURE_REVIEW.md": result.payload["review"],
-                    "architecture-decisions.json": result.payload["decisions"],
-                },
-            )
+            artifacts = {
+                "architecture.json": result.payload,
+                "ARCHITECTURE.md": result.payload["markdown"],
+                "ARCHITECTURE_REVIEW.md": result.payload["review"],
+                "architecture-decisions.json": result.payload["decisions"],
+            }
+            if project.supervised:
+                value = self._architecture_approval_value(project, result.payload)
+                exact = fingerprint(value)
+                project.question = f"Review architecture. Use 'approve {exact}' or 'reject {exact}'."
+                self._gate(project, "architecture", value, artifacts)
+            else:
+                self._move(project, "planning", artifacts)
+
+    def _architecture_approval_value(self, project: Project, architecture: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "project": project.id,
+            "revision": self._revision(project),
+            "requirements": self.store.artifact(project.id, "REQUIREMENTS.json"),
+            "prd_approval": self.store.artifact(project.id, "approval-prd.json"),
+            "architecture": architecture,
+        }
 
     def _architecture_cycles(self, project: Project, ws: Workspace, changed: set[str]) -> list[str]:
         python_paths = {path for path in project.inventory if path.endswith(".py")
@@ -2233,6 +2285,8 @@ class Workflow:
         }
         expected_ids = {item.id for item in batch.requirements}
         architecture = self.store.artifact(project.id, "architecture.json")
+        if project.supervised:
+            self._approval(project, "architecture", self._architecture_approval_value(project, architecture))
         planning_context = {"architecture": architecture["decisions"]}
         self._add_architecture_proposals(project, planning_context)
         result = await self._invoke(
@@ -2332,6 +2386,8 @@ class Workflow:
             "security": self.settings.security.model_dump(),
             "agents": self.settings.agents.model_dump(),
         }
+        if project.supervised:
+            value["architecture_approval"] = self.store.artifact(project.id, "approval-architecture.json")
         profile = self._profile_for(project)
         if profile is not None:
             policy = profile[1].model_dump()
@@ -2716,8 +2772,11 @@ class Workflow:
             f"Review {len(scope['changes'])} protected changes in {key}. "
             f"Use 'approve {exact}' to accept changes within the approved plan, or 'reject {exact}'."
         )
-        self.store.checkpoint(project, "validation_policy_review_requested", {"task": task.task_id},
-                              {key: request})
+        if project.supervised:
+            self._gate(project, "dependency", scope, {key: request})
+        else:
+            self.store.checkpoint(project, "validation_policy_review_requested", {"task": task.task_id},
+                                  {key: request})
         return False
 
     def _answer_profile_operator_review(self, project: Project, text: str) -> Project:
@@ -2736,6 +2795,8 @@ class Workflow:
                 or response[0] not in {"approve", "reject"} or response[1] != expected
             ):
                 raise FactoryError("Review must match the active protected-change fingerprint")
+            if project.supervised and (project.gate != "dependency" or project.pending_fingerprint != expected):
+                raise FactoryError("Review must match the active dependency gate")
             approved = response[0] == "approve"
             if approved and not current["within_scope"]:
                 raise FactoryError("Protected paths outside the approved plan require a separately approved task")
@@ -2745,7 +2806,12 @@ class Workflow:
             project.question = None
             project.waiting_agent = None
             decision = current | {"fingerprint": expected, "status": status, "actor": "operator"}
-            self.store.checkpoint(project, "validation_policy_review_decided", {"task": task.task_id, "status": status},
+            details = {"task": task.task_id, "status": status}
+            if project.supervised:
+                details.update(gate="dependency", approved=approved, fingerprint=expected, revision=current["revision"])
+                project.gate = None
+                project.pending_fingerprint = None
+            self.store.checkpoint(project, "validation_policy_review_decided", details,
                                   {key: decision, f"{task.task_id}-profile-operator-review-{expected}.json": decision})
             return project
 
@@ -2864,7 +2930,8 @@ class Workflow:
         tdd = None if red else self._tdd_cycle_for_validation(project, task, ws)
         results: list[Validation] = []
         selected = None if red else self._profile_for(project)
-        if selected and not self._profile_operator_review(project, task, ws):
+        supervised = isinstance(project, Project) and project.supervised
+        if not red and (selected or supervised) and not self._profile_operator_review(project, task, ws):
             return
         revision = self._revision(project)
         profile_artifact = f"{task.task_id}-profile-validation-{revision}.json"

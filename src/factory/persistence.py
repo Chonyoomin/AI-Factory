@@ -148,6 +148,7 @@ class Project(Contract):
     subscription_call_limit: int = Field(default=0, ge=0)
     subscription_mode: bool = False
     candidate: bool = False
+    supervised: bool = False
     inventory: dict[str, str] = Field(default_factory=dict)
     baseline: dict[str, str] = Field(default_factory=dict)
 
