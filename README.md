@@ -28,6 +28,8 @@ claude auth login --claudeai
 factory --subscriptions doctor --benchmark-local --benchmark-subscriptions
 ```
 
+Each agent has a model assignment for both subscriptions and an independent effort profile. Inspect them with `factory --subscriptions agents list`. Set `FACTORY_SUBSCRIPTION_PROVIDER` to `claude` or `codex` to use only that subscription across all agent roles, or leave it at `hybrid` for the default routing. Run `factory --subscriptions config reload` when switching an active configuration.
+
 ### 2. Register a project and approve the plan
 
 Use a clean Git checkout outside the Factory checkout and its state directory. Work on a dedicated branch. Replace `../demo` and `../demo-spec.md` with your project and PRD paths. PRDs can be Markdown, plain text, or PDF. To start from an idea, use `--prompt "Describe what to build"` in place of `--prd ../demo-spec.md`. Set the subscription call limit for your run.
