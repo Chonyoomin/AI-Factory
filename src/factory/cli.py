@@ -23,6 +23,8 @@ from factory.optimizer import (
 )
 from factory.orchestration import Workflow
 from factory.persistence import Store
+from factory.models import dispatch_model_id
+from factory.subscription_profiles import NATIVE_EFFORT
 from factory.schemas import Approval
 from factory.skills import Skills
 
@@ -162,6 +164,11 @@ async def dispatch(args: argparse.Namespace) -> Any:
             | {
                 "model": settings.models.agents[name],
                 "effort": settings.router.agents[name],
+                "subscription_models": {
+                    key: {"model": dispatch_model_id(model, name),
+                          "effort": NATIVE_EFFORT[settings.router.agents[name]]}
+                    for key, model in settings.models.models.items() if model.subscription
+                },
                 "skills": skills,
             }
             for name, spec in settings.agents.agents.items()

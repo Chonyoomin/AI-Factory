@@ -598,6 +598,7 @@ class MemoryQuery(Contract):
 
 
 class ModelRequest(Contract):
+    agent: Identifier | None = None
     instructions: Text
     prompt: Text
     schema_: dict[str, Any]

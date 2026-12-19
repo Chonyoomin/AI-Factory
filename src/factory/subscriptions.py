@@ -10,6 +10,7 @@ from typing import Any
 from factory.config import FactoryError, ModelSpec
 from factory.models import ProviderError, capacity, integer, model_id
 from factory.schemas import ModelRequest, ModelResponse, Usage
+from factory.subscription_profiles import assigned_model, NATIVE_EFFORT
 
 MAX_OUTPUT_BYTES = 256_000
 PLATFORM_ENV = {
@@ -265,6 +266,8 @@ class SubscriptionAdapter:
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
         model = model_id(self.spec)
+        if request.agent is not None:
+            model = assigned_model(request.agent, model, self.spec.agent_models)
         with tempfile.TemporaryDirectory(prefix="factory-subscription-") as directory:
             root = Path(directory)
             await self.check_login(root)
@@ -277,6 +280,7 @@ class SubscriptionAdapter:
             raise ProviderError("Subscription CLI did not report output token usage")
         if response.usage.output_tokens > request.max_output_tokens:
             raise ProviderError("Subscription CLI exceeded the requested output token allowance")
+        response.effective_controls["model_id"] = model
         return response
 
     async def generate_codex(
@@ -292,7 +296,10 @@ class SubscriptionAdapter:
             f"model_instructions_file={json.dumps(instructions_path.as_posix())}",
         ]
         reasoning = "provider_default"
-        if self.spec.reasoning == "openai":
+        if request.agent is not None:
+            reasoning = NATIVE_EFFORT[request.effort]
+            args.extend(("-c", f"model_reasoning_effort={json.dumps(reasoning)}"))
+        elif self.spec.reasoning == "openai":
             reasoning = {
                 "minimal": "low",
                 "low": "low",
@@ -356,6 +363,10 @@ class SubscriptionAdapter:
         ]
         if model != "default":
             args.extend(("--model", model))
+        reasoning = "provider_default"
+        if request.agent is not None:
+            reasoning = NATIVE_EFFORT[request.effort]
+            args.extend(("--effort", reasoning))
         env = {
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request.max_output_tokens),
             "MAX_STRUCTURED_OUTPUT_RETRIES": "1",
@@ -393,7 +404,7 @@ class SubscriptionAdapter:
             effective_controls={
                 "billing": "subscription",
                 "native_tool_policy": "disabled",
-                "reasoning": "provider_default",
+                "reasoning": reasoning,
                 "provider_output_cap_supported": True,
                 "max_output_tokens": request.max_output_tokens,
             },

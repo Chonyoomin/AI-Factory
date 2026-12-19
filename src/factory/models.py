@@ -11,6 +11,7 @@ import httpx
 from factory.config import Effort, FactoryError, ModelSpec, Settings, env_value
 from factory.execution import RecoverableFailure
 from factory.persistence import BudgetExhausted, Project, Store, clean, redact
+from factory.subscription_profiles import assigned_model
 from factory.schemas import BudgetContext, BudgetMetric, CommercialRoutingPolicy, ModelRequest, ModelResponse, RecoveryRoute, RouteAssessment, RouteDecision, Usage
 
 
@@ -75,6 +76,11 @@ def model_id(spec: ModelSpec) -> str:
     if not model:
         raise FactoryError("The assigned model ID is unset")
     return model
+
+
+def dispatch_model_id(spec: ModelSpec, agent: str) -> str:
+    configured = model_id(spec)
+    return assigned_model(agent, configured, spec.agent_models) if spec.subscription else configured
 
 
 def capacity(spec: ModelSpec) -> int:
@@ -381,6 +387,8 @@ class Router:
         purpose: str = "generation",
     ) -> ModelResponse:
         spec = self.settings.models.models[key]
+        if spec.subscription:
+            request = request.model_copy(update={"agent": context.agent})
         policy = policy or self.store.commercial_routing(project.id)
         estimate: dict[BudgetMetric, int] = {
             "tokens": input_bound + spec.managed_input_tokens + request.max_output_tokens,
@@ -434,7 +442,8 @@ class Router:
             finally:
                 self.store.log(
                     project.id, "routing_dispatch", agent=context.agent, model=key,
-                    model_id=env_value(spec.model), task=context.task, request_id=context.request,
+                    model_id=dispatch_model_id(spec, context.agent) if spec.subscription else env_value(spec.model),
+                    task=context.task, request_id=context.request,
                     decision=decision, duration_ms=elapsed, outcome=outcome, purpose=purpose,
                     model_config={
                         "provider": spec.provider, "structured": spec.structured,
@@ -741,7 +750,7 @@ class Router:
                             agent=agent,
                             model=key,
                             request_id=budget.request,
-                            model_id=model_id(spec),
+                            model_id=dispatch_model_id(spec, agent),
                             effort=effort,
                             attempt=attempt + 1,
                             duration_ms=round((monotonic() - started) * 1000),

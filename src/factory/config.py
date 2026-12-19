@@ -94,6 +94,7 @@ class ModelSpec(Contract):
     input_microusd_per_token: int | None = Field(default=None, ge=0)
     output_microusd_per_token: int | None = Field(default=None, ge=0)
     managed_input_tokens: int = Field(default=0, ge=0, le=32000)
+    agent_models: dict[Identifier, str] = Field(default_factory=dict)
 
     @property
     def commercial(self) -> bool:
@@ -132,6 +133,11 @@ class ModelSpec(Contract):
             )
         ):
             raise ValueError("Subscription adapters use native sign-in and a call allowance")
+        if self.agent_models and (
+            not self.subscription or set(self.agent_models) != set(AGENT_IDS)
+            or any(not model.strip() or model == "default" for model in self.agent_models.values())
+        ):
+            raise ValueError("Subscription agent models must assign all agents explicit model IDs")
         if self.managed_input_tokens and not self.subscription:
             raise ValueError("Only native CLI adapters have managed input overhead")
         return self
@@ -312,6 +318,14 @@ class Settings:
             self.models.agents = {
                 name: alternatives.get(model, model) for name, model in self.models.agents.items()
             }
+            provider = os.getenv("FACTORY_SUBSCRIPTION_PROVIDER", "hybrid")
+            if provider not in {"hybrid", "claude", "codex"}:
+                raise FactoryError("FACTORY_SUBSCRIPTION_PROVIDER must be hybrid, claude or codex")
+            if provider != "hybrid":
+                selected = alternatives.get(provider)
+                if selected is None:
+                    raise FactoryError("The selected subscription provider is not configured")
+                self.models.agents = {name: selected for name in self.models.agents}
         self.skills = SkillConfig.model_validate(self.documents["SKILLS.md"])
         self.router = RouterConfig.model_validate(self.documents["ROUTER.md"])
         security_document = self.documents["configs/security.yaml"]
