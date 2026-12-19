@@ -149,6 +149,7 @@ class Project(Contract):
     subscription_mode: bool = False
     candidate: bool = False
     supervised: bool = False
+    autonomous: bool = False
     inventory: dict[str, str] = Field(default_factory=dict)
     baseline: dict[str, str] = Field(default_factory=dict)
 

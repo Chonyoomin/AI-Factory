@@ -428,8 +428,14 @@ class TddCycle(Contract):
     refactored: bool = False
 
 
+AutonomousExceptionKind = Literal[
+    "requirements_change", "architecture_deviation", "privileged_operation",
+    "security_policy", "budget_increase", "release",
+]
+
+
 class Approval(Contract):
-    gate: Literal["prd", "architecture", "plan", "checkpoint"]
+    gate: Literal["prd", "architecture", "plan", "checkpoint", "autonomous-exception"]
     fingerprint: Text
     approved: bool
     actor: Text

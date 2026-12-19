@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, TypedDict
+from typing import Any, TypedDict, get_args
 
 from langgraph.graph import END, START, StateGraph
 
@@ -17,6 +17,7 @@ from factory.models import ProviderError, Router
 from factory.optimizer import checkpoint_profile
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
+    AutonomousExceptionKind,
     BudgetMetric, ParallelTaskClaim, TaskIntegrationResult, TaskWorktree,
     AgentContext,
     AgentResult,
@@ -628,12 +629,94 @@ class Workflow:
                     child.cancel()
             await asyncio.gather(active, cancellation, return_exceptions=True)
 
+    async def run_autonomous(self, project_id: str, task_id: str) -> Project:
+        """Run at most the explicitly approved current task and honor every existing gate."""
+        return await self.run(project_id, interruptible=True, autonomous_task=task_id)
+
+    def _autonomous_task(self, project: Project, task_id: str) -> AgentTask:
+        if project.status != "ready" or project.gate or project.question:
+            raise FactoryError("Autonomous execution requires a ready project with no pending gate")
+        tasks = self._task_plan(project)
+        index = project.task_index - int(project.stage == "checkpoint_architecture")
+        if (not 0 <= index < len(tasks) or tasks[index].task_id != task_id
+                or project.stage not in {*TEST_STAGES, "red", "validation", "review", "evaluation",
+                                         "checkpoint", "checkpoint_architecture", "recovery"}):
+            raise FactoryError("Autonomous execution requires the approved current task")
+        return tasks[index]
+
+    def request_autonomous_exception(
+        self, project_id: str, task_id: str, category: AutonomousExceptionKind, reason: str,
+    ) -> Project:
+        """Stop autonomous work pending a human decision about a consequential operation."""
+        if category not in get_args(AutonomousExceptionKind) or not reason.strip():
+            raise FactoryError("An authorized exception category and explanation are required")
+        with self.store.lock(project_id):
+            project = self.store.get(project_id)
+            self._check_billing_mode(project)
+            self._autonomous_task(project, task_id)
+            ws = Workspace(Path(project.workspace), self.settings.security)
+            with self.store.lock(f"workspace:{ws.root}"):
+                self._assert_snapshot(project, ws)
+                value = {"project": project.id, "task": task_id, "stage": project.stage,
+                         "category": category, "reason": redact(reason)[:1200],
+                         "revision": self._revision(project)}
+                exact = fingerprint(value)
+                project.autonomous = True
+                project.question = f"Review the autonomous exception. Use 'approve {exact}' or 'reject {exact}'."
+                self._gate(project, "autonomous-exception", value, {
+                    "_active-autonomous-exception.json": value,
+                    f"autonomous-exception-{exact}.json": value,
+                })
+                self.store.log(project.id, "autonomous_escalation", category=category, task=task_id,
+                               fingerprint=exact, revision=value["revision"])
+                return project
+
+    def _decide_autonomous_exception(self, project: Project, approval: Approval) -> Project:
+        value = self._get(project, "_active-autonomous-exception.json", {})
+        if (not project.autonomous or project.status != "waiting" or project.gate != "autonomous-exception"
+                or not approval.actor.strip() or project.pending_fingerprint != approval.fingerprint
+                or fingerprint(value) != approval.fingerprint or value.get("project") != project.id
+                or value.get("revision") != self._revision(project) or value.get("stage") != project.stage):
+            self.store.log(project.id, "autonomous_exception_denied", task=value.get("task"),
+                           category=value.get("category"), reason="Stale or invalid approval")
+            raise FactoryError("Approval does not match the active autonomous exception")
+        ws = Workspace(Path(project.workspace), self.settings.security)
+        with self.store.lock(f"workspace:{ws.root}"):
+            self._assert_snapshot(project, ws)
+            tasks = self._task_plan(project)
+            index = project.task_index - int(project.stage == "checkpoint_architecture")
+            if not 0 <= index < len(tasks) or tasks[index].task_id != value["task"]:
+                raise FactoryError("The autonomous exception is for a stale task")
+            decision = {**value, **approval.model_dump()}
+            # Approval records a decision; the actual operation must still use its existing authorized entry point.
+            if approval.approved:
+                project.status, project.stop_reason = "ready", None
+                project.gate = project.pending_fingerprint = project.question = None
+            else:
+                project.status, project.stop_reason = "blocked", "Human rejected the autonomous exception"
+            self.store.checkpoint(project, "autonomous_exception_decided", decision, {
+                f"autonomous-exception-{approval.fingerprint}-decision.json": decision,
+            })
+            return project
+
     async def run(self, project_id: str, *, planning_only: bool = False,
-                  interruptible: bool = False) -> Project:
+                  interruptible: bool = False, autonomous_task: str | None = None) -> Project:
         with self.store.lock(project_id):
             project, memory = self.store.restore_checkpoint(project_id)
             self._check_billing_mode(project)
             self.store.apply_control(project)
+            admitted_index = project.task_index - int(project.stage == "checkpoint_architecture")
+            if autonomous_task is not None:
+                try:
+                    task = self._autonomous_task(project, autonomous_task)
+                    validate_task(task, Workspace(Path(project.workspace), self.settings.security))
+                except FactoryError as exc:
+                    self.store.log(project.id, "autonomous_denied", task=autonomous_task, reason=redact(str(exc)))
+                    raise
+                project.autonomous = True
+                self.store.checkpoint(project, "autonomous_task_admitted", {
+                    "task": task.task_id, "revision": self._revision(project), "monitoring_enabled": False,
+                })
             if project.stage == "source":
                 raise FactoryError("Attach a PRD before planning this registration")
             if project.status != "ready":
@@ -671,6 +754,9 @@ class Workflow:
                 compiled = graph.compile()
                 while True:
                     self.store.apply_control(project)
+                    if (autonomous_task is not None and project.task_index != admitted_index
+                            and project.stage != "checkpoint_architecture"):
+                        break
                     if project.status != "ready":
                         break
                     if planning_only and project.stage not in PLANNING_STAGES:
@@ -1083,6 +1169,14 @@ class Workflow:
             project = self.store.get(project_id)
             if project.status != "waiting" or not project.question:
                 raise FactoryError("No agent question is awaiting an answer")
+            if project.gate == "autonomous-exception":
+                parts = text.split()
+                if len(parts) != 2 or parts[0] not in {"approve", "reject"}:
+                    raise FactoryError("Use approve or reject with the active autonomous exception fingerprint")
+                return self._decide_autonomous_exception(project, Approval(
+                    gate="autonomous-exception", fingerprint=parts[1], approved=parts[0] == "approve",
+                    actor="operator",
+                ))
             if project.gate == "architecture":
                 parts = text.split()
                 if len(parts) != 2 or parts[0] not in {"approve", "reject"}:
@@ -1108,6 +1202,8 @@ class Workflow:
             return self._approve_locked(project, approval)
 
     def _approve_locked(self, project: Project, approval: Approval) -> Project:
+        if approval.gate == "autonomous-exception":
+            return self._decide_autonomous_exception(project, approval)
         if (
             project.status != "waiting"
             or project.gate != approval.gate
@@ -2791,7 +2887,7 @@ class Workflow:
             f"Review {len(scope['changes'])} protected changes in {key}. "
             f"Use 'approve {exact}' to accept changes within the approved plan, or 'reject {exact}'."
         )
-        if project.supervised:
+        if project.supervised or project.autonomous:
             self._gate(project, "dependency", scope, {key: request})
         else:
             self.store.checkpoint(project, "validation_policy_review_requested", {"task": task.task_id},
@@ -2814,7 +2910,8 @@ class Workflow:
                 or response[0] not in {"approve", "reject"} or response[1] != expected
             ):
                 raise FactoryError("Review must match the active protected-change fingerprint")
-            if project.supervised and (project.gate != "dependency" or project.pending_fingerprint != expected):
+            if (project.supervised or project.autonomous) and (
+                    project.gate != "dependency" or project.pending_fingerprint != expected):
                 raise FactoryError("Review must match the active dependency gate")
             approved = response[0] == "approve"
             if approved and not current["within_scope"]:
@@ -2826,7 +2923,7 @@ class Workflow:
             project.waiting_agent = None
             decision = current | {"fingerprint": expected, "status": status, "actor": "operator"}
             details = {"task": task.task_id, "status": status}
-            if project.supervised:
+            if project.supervised or project.autonomous:
                 details.update(gate="dependency", approved=approved, fingerprint=expected, revision=current["revision"])
                 project.gate = None
                 project.pending_fingerprint = None
@@ -2949,8 +3046,8 @@ class Workflow:
         tdd = None if red else self._tdd_cycle_for_validation(project, task, ws)
         results: list[Validation] = []
         selected = None if red else self._profile_for(project)
-        supervised = isinstance(project, Project) and project.supervised
-        if not red and (selected or supervised) and not self._profile_operator_review(project, task, ws):
+        operator_review = isinstance(project, Project) and (project.supervised or project.autonomous)
+        if not red and (selected or operator_review) and not self._profile_operator_review(project, task, ws):
             return
         revision = self._revision(project)
         profile_artifact = f"{task.task_id}-profile-validation-{revision}.json"
