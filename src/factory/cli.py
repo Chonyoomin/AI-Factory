@@ -14,6 +14,13 @@ from factory import __version__
 from factory.config import ConfigurationRegistry, FactoryError, env_value
 from factory.doctor import doctor
 from factory.handoff import prepare_handoff
+from factory.optimizer import (
+    optimize_factory,
+    profile_execution,
+    record_optimization,
+    record_regression_test,
+    review_optimization,
+)
 from factory.orchestration import Workflow
 from factory.persistence import Store
 from factory.schemas import Approval
@@ -105,6 +112,22 @@ def parser() -> argparse.ArgumentParser:
     handoff_flags(commands.add_parser("handoff"))
     self_commands = commands.add_parser("self").add_subparsers(dest="action", required=True)
     handoff_flags(self_commands.add_parser("plan"))
+    optimization = self_commands.add_parser("optimize", help="Measure factory performance and propose improvements")
+    optimization.add_argument("--rows", type=int, default=20_000)
+    optimization.add_argument("--repeats", type=int, default=7)
+    optimization.add_argument("--target", type=float, default=100)
+    optimization.add_argument("--project", help="Record the optimization in a matching candidate project")
+    optimization.add_argument("--profile-project", help="Include a project’s measured runtime latency")
+    optimization_review = self_commands.add_parser("optimize-review")
+    optimization_review.add_argument("id")
+    optimization_review.add_argument("report")
+    optimization_review.add_argument("--task", required=True)
+    optimization_review.add_argument("--actor", required=True)
+    regression = self_commands.add_parser("regression-test", help="Generate a test from a reproduced defect")
+    regression.add_argument("id")
+    regression.add_argument("evidence")
+    regression.add_argument("--module", required=True)
+    regression.add_argument("--function", required=True)
     return cli
 
 
@@ -171,6 +194,23 @@ async def dispatch(args: argparse.Namespace) -> Any:
             subscription_call_limit=args.subscription_call_limit,
         )
     workflow = Workflow(settings, store)
+    if command == "self" and args.action == "optimize":
+        if args.project and args.profile_project and args.project != args.profile_project:
+            raise FactoryError("Recording and profiling must use the same project")
+        if args.project:
+            return record_optimization(workflow, args.project, rows=args.rows, repeats=args.repeats,
+                                       target=args.target, profile=True)
+        report = optimize_factory(Path(__file__).resolve().parents[2], rows=args.rows,
+                                  repeats=args.repeats, target=args.target)
+        if args.profile_project:
+            store.get(args.profile_project)
+            report["runtime_profile"] = profile_execution(store.records(args.profile_project))
+        return report
+    if command == "self" and args.action == "optimize-review":
+        return await review_optimization(workflow, args.id, args.report, task_id=args.task, actor=args.actor)
+    if command == "self" and args.action == "regression-test":
+        return record_regression_test(workflow, args.id, args.evidence,
+                                      module=args.module, function=args.function)
     if command == "project":
         if args.action == "attach":
             return workflow.attach(args.id, args.prd, args.reference_prd).model_dump()

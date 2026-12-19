@@ -180,6 +180,8 @@ class Store:
                     seq INTEGER PRIMARY KEY, project TEXT NOT NULL, time TEXT NOT NULL,
                     kind TEXT NOT NULL, value TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS audit_project_sequence ON audit(project, seq);
+                CREATE INDEX IF NOT EXISTS audit_project_kind_sequence ON audit(project, kind, seq);
                 CREATE TABLE IF NOT EXISTS spend (
                     seq INTEGER PRIMARY KEY, project TEXT NOT NULL, amount INTEGER NOT NULL
                 );
@@ -879,17 +881,73 @@ class Store:
         if record is not None:
             self._put_memory(conn, project, record)
 
-    def records(self, project: str) -> list[ExecutionRecord]:
+    def latest_sequence(self, project: str) -> int:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM audit WHERE project = ?", (project,),
+            ).fetchone()[0]
+
+    def records(self, project: str, *, after: int | None = None,
+                kinds: tuple[str, ...] | None = None) -> list[ExecutionRecord]:
+        if kinds == ():
+            return []
+        sql = "SELECT seq,time,kind,value FROM audit WHERE project = ?"
+        parameters: list[str | int] = [project]
+        if after is not None:
+            sql += " AND seq > ?"
+            parameters.append(after)
+        if kinds is not None:
+            sql += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            parameters.extend(kinds)
         secrets = _environment_secrets()
         with self.connect() as conn:
             return [
                 ExecutionRecord(sequence=s, project_id=project, time=t, kind=k,
                                 data=audit_clean(json.loads(v), secrets))
-                for s, t, k, v in conn.execute(
-                    "SELECT seq,time,kind,value FROM audit WHERE project = ? ORDER BY seq",
-                    (project,),
-                )
+                for s, t, k, v in conn.execute(sql + " ORDER BY seq", parameters)
             ]
+
+    def routing_statistics(self, project: str, models: list[str]) -> dict[str, tuple[float | None, float | None]]:
+        """Aggregate model attempts using the same visible identifiers and durations as the audit."""
+        secrets = _environment_secrets()
+        visible = set(models)
+        redacted_names: dict[str, str] = {}
+        relevant = {
+            name for name in ("model", "duration_ms", "elapsed_ms")
+            if _redact_text(name, secrets) == name
+        }
+        attempts = dict.fromkeys(models, 0)
+        successes = dict.fromkeys(models, 0)
+        timings: dict[str, list[float]] = {name: [] for name in models}
+        if "model" in relevant and visible:
+            with self.connect() as conn:
+                for kind, value in conn.execute(
+                    "SELECT kind,value FROM audit INDEXED BY audit_project_kind_sequence WHERE project = ? "
+                    "AND kind IN ('model', 'model_failure') ORDER BY seq", (project,),
+                ):
+                    data = json.loads(value)
+                    raw_model = data.get("model")
+                    if not isinstance(raw_model, str):
+                        continue
+                    if raw_model not in redacted_names:
+                        redacted_names[raw_model] = _redact_text(raw_model, secrets)
+                    model = redacted_names[raw_model]
+                    if model not in visible:
+                        continue
+                    attempts[model] += 1
+                    successes[model] += int(kind == "model")
+                    elapsed = data.get("elapsed_ms") if "elapsed_ms" in relevant else None
+                    if "duration_ms" in relevant:
+                        elapsed = data.get("duration_ms", elapsed)
+                    if isinstance(elapsed, int | float):
+                        timings[model].append(elapsed)
+        return {
+            name: (
+                sum(timings[name]) / len(timings[name]) if timings[name] else None,
+                successes[name] / attempts[name] if attempts[name] else None,
+            )
+            for name in models
+        }
 
     def execution_report(self, project: str) -> dict[str, Any]:
         """Read the project's redacted local audit and inference totals."""

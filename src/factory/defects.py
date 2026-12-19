@@ -1,5 +1,6 @@
 import json
 import random
+import sys
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -8,7 +9,6 @@ from typing import Any
 
 from factory.persistence import redact
 from factory.schemas import ObservedDefect
-
 
 MAX_CASES = 128
 
@@ -58,6 +58,12 @@ def detect_fixture_defects(
         reproduced = _json(_observe(observe, case.input)) == _json(actual)
         receipt = {"source": "benign_fixture", "case": case.name, "seed": seed, "input": deepcopy(case.input),
                    "expected": deepcopy(expected), "actual": deepcopy(actual)}
+        module = getattr(observe, "__module__", None)
+        function = getattr(observe, "__name__", None)
+        if isinstance(module, str) and module != "__main__" and isinstance(function, str) and function.isidentifier():
+            namespace = sys.modules.get(module)
+            if namespace is not None and vars(namespace).get(function) is observe:
+                receipt["target"] = {"module": module, "function": function}
         identity = sha256(_json([requirement_ids, seed, case.name, case.input]).encode()).hexdigest()[:12]
         reports.append(ObservedDefect(
             bug_id=f"BUG-{identity}", requirement_ids=list(requirement_ids), source_agent="bug_detector",

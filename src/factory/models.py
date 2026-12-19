@@ -378,6 +378,7 @@ class Router:
         self, project: Project, context: BudgetContext, key: str, request: ModelRequest,
         *, input_bound: int, timeout: float, retry: bool = False,
         policy: CommercialRoutingPolicy | None = None, decision: str = "direct",
+        purpose: str = "generation",
     ) -> ModelResponse:
         spec = self.settings.models.models[key]
         policy = policy or self.store.commercial_routing(project.id)
@@ -434,7 +435,7 @@ class Router:
                 self.store.log(
                     project.id, "routing_dispatch", agent=context.agent, model=key,
                     model_id=env_value(spec.model), task=context.task, request_id=context.request,
-                    decision=decision, duration_ms=elapsed, outcome=outcome,
+                    decision=decision, duration_ms=elapsed, outcome=outcome, purpose=purpose,
                     model_config={
                         "provider": spec.provider, "structured": spec.structured,
                         "reasoning": spec.reasoning, "concurrency": spec.concurrency,
@@ -520,7 +521,7 @@ class Router:
                 return None
             async with self.slots[local]:
                 response = await self._budgeted_generate(project, budget, local, request, input_bound=1280,
-                                                         timeout=min(10, spec.timeout_seconds))
+                                                         timeout=min(10, spec.timeout_seconds), purpose="classification")
             if ((response.usage.input_tokens or 0) > 1280 or
                     (response.usage.output_tokens or 0) > request.max_output_tokens):
                 raise ValueError("Local classification exceeded its token bounds")
@@ -552,7 +553,7 @@ class Router:
         primary = model_override or self.settings.models.agents[agent]
         policy = policy or self.store.commercial_routing(project.id)
         names = self._routing_chain(primary, agent, policy) if use_fallback else [primary]
-        history = self.store.records(project.id)
+        history = self.store.routing_statistics(project.id, names)
         remaining = project.budget_microusd - self.store.spent(project.id)
         used_calls = sum(self.store.subscription_calls(project.id).values())
         max_retries = min(self.settings.agents.agents[agent].retries, config.routing.max_retries)
@@ -566,13 +567,7 @@ class Router:
 
         options = []
         for name in names:
-            trials = [record for record in history if record.data.get("model") == name
-                      and record.kind in {"model", "model_failure"}]
-            timings = [elapsed for record in trials if isinstance(
-                elapsed := record.data.get("duration_ms", record.data.get("elapsed_ms")), (int, float)
-            )]
-            latency = sum(timings) / len(timings) if timings else None
-            success = sum(record.kind == "model" for record in trials) / len(trials) if trials else None
+            latency, success = history[name]
             for effort in efforts:
                 try:
                     spec = self.settings.models.models[name]

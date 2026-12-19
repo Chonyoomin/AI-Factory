@@ -313,16 +313,17 @@ class Agent:
                                 "task": task.model_dump(), "context": context.model_dump()})
             arms = []
             for mode in ("baseline", "caveman"):
-                previous = max((record.sequence for record in self.store.records(project.id)), default=0)
+                previous = self.store.latest_sequence(project.id)
                 trial = Agent(self.settings, self.store, self.router, project, self.workspace, self.runner, self.id,
                               allow_commands=True, proposal_only=True, benchmark_mode=mode, benchmark_model=model)
                 result = await trial.execute(task, context)
                 if not result.changes or result.question:
                     raise FactoryError("The benchmark model did not return a completed source proposal")
                 records = [
-                    record for record in self.store.records(project.id)
-                    if record.sequence > previous and record.data.get("agent") == self.id
-                    and record.kind in {"model", "model_failure"}
+                    record for record in self.store.records(
+                        project.id, after=previous, kinds=("model", "model_failure"),
+                    )
+                    if record.data.get("agent") == self.id
                 ]
                 if not records or any(record.kind != "model" for record in records):
                     raise FactoryError("The benchmark needs complete usage evidence for every model call")

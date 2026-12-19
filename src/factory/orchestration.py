@@ -14,6 +14,7 @@ from factory.documents import declared_requirement_ids, load_sections
 from factory.execution import task_git, merge_task_tree, DockerRunner, RecoverableFailure, expected_test_failure, protected_profile_path, run_validation_profile
 from factory.memory import MemoryBackend, SQLiteMemoryBackend
 from factory.models import ProviderError, Router
+from factory.optimizer import checkpoint_profile
 from factory.persistence import BudgetExhausted, Busy, Project, Store, encode, fingerprint, redact
 from factory.schemas import (
     BudgetMetric, ParallelTaskClaim, TaskIntegrationResult, TaskWorktree,
@@ -1872,8 +1873,8 @@ class Workflow:
         if changed and (cycles := self._architecture_cycles(project, ws, changed)):
             evidence["drift"] = [f"import-cycle:{path}" for path in cycles]
         failed: dict[tuple[str, ...], list[str]] = {}
-        for entry in self.store.records(project.id):
-            if entry.kind == "validation" and entry.data.get("task") == task.task_id and entry.data.get("phase") == "validation":
+        for entry in self.store.records(project.id, kinds=("validation",)):
+            if entry.data.get("task") == task.task_id and entry.data.get("phase") == "validation":
                 result = entry.data.get("result", {})
                 if result.get("exit_code") == 1 and not result.get("timed_out") and result.get("command"):
                     failed.setdefault(tuple(result["command"]), []).append(f"audit:{entry.sequence}:validation")
@@ -1925,17 +1926,24 @@ class Workflow:
             if (pin is None or skill not in Skills(self.settings).assigned(role)
                     or {"apply_patch", "create_file", "execute_command", "store_artifact", "run_tests", "launch_application"}.intersection(permissions)):
                 raise FactoryError("Architecture assessment requires a pinned, read-only role")
-            before = max((item.sequence for item in self.store.records(project.id)), default=0)
-            result = await self._invoke(project, ws, role,
+            before = self.store.latest_sequence(project.id)
+            instructions = (
                 f"Perform a read-only structural assessment. Consider {dimensions}. Cite concrete evidence. "
-                f"Record recommendations for operator review. Trigger evidence: {encode(evidence)}",
+                f"Record recommendations for operator review. Trigger evidence: {encode(evidence)}"
+            )
+            if "optimization" in evidence:
+                instructions += " Prefix each actionable optimization decision with its OPT-number and a colon."
+                if role == "reviewer":
+                    decisions = receipt["outcomes"]["architect"]["assessment"].get("decisions", [])
+                    instructions += f" Review these exact proposed decisions against the measurements: {encode(decisions)}"
+            result = await self._invoke(project, ws, role, instructions,
                 {"requirements": {"task": task.task_id, "revision": revision, "triggers": evidence},
                  "workspace": sorted(project.inventory), "changes": evidence}, task, detached=True)
             if result is None or result.question or result.changes:
                 raise FactoryError("Architecture assessment must return observations without edits or questions")
             self._assert_snapshot(project, ws)
-            invocation = next((item for item in self.store.records(project.id) if item.sequence > before
-                               and item.kind == "skill" and item.data.get("agent") == role
+            invocation = next((item for item in self.store.records(project.id, after=before, kinds=("skill",))
+                               if item.data.get("agent") == role
                                and item.data.get("skill") == skill and item.data.get("revision") == pin.revision), None)
             if invocation is None:
                 raise FactoryError("Architecture assessment lacks its pinned skill invocation")
@@ -1954,6 +1962,7 @@ class Workflow:
         commit = self.store.artifact(project.id, checkpoint_key)["commit"]
         if not commit or commit != project.head:
             raise FactoryError("Architecture assessment requires the current Git checkpoint")
+        optimization = checkpoint_profile(self.store, project, task.task_id)
         if project.task_index == len(tasks) and "EXECUTION_TRACE.json" in self.store.artifact_names(project.id):
             await self.assess_architecture(project, ws, task, milestone=True)
         assessment_key = f"{task.task_id}-architecture-assessment.json"
@@ -1968,6 +1977,15 @@ class Workflow:
                 "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit
             ).decode()
             links = [checkpoint_key, f"{task.task_id}-validation.json", "architecture.json"]
+            performance = {}
+            if optimization is not None:
+                profile_key, profile = optimization
+                links.append(profile_key)
+                performance = {"self_optimization": {
+                    "target_speedup": profile["target_speedup"],
+                    "observed_timings": profile["runtime_profile"],
+                    "recommendations": profile["recommendations"],
+                }}
             result = await self._invoke(
                 project,
                 ws,
@@ -1983,6 +2001,7 @@ class Workflow:
                         "requirement_ids": task.requirement_ids,
                         "commit": commit,
                         "artifacts": links,
+                        **performance,
                     },
                     "workspace": {
                         "changed_paths": changed.rstrip("\0").split("\0") if changed else [],
